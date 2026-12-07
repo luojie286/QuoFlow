@@ -607,6 +607,106 @@ class QuoteValidatorTest {
         assertThat(validator.validate(extracted, pages)).isEmpty();
     }
 
+    @Test
+    void crRound3_specModelColumnDoesNotStealSkuFromMaterialCodeColumn() {
+        String pageText = """
+                币种: CNY
+                规格型号 | 物料编码 | 数量 | 单位 | 单价 | 小计
+                不锈钢截止阀 | M-100 | 10 | 个 | 80.00 | 800.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_spec", "SUP-SPEC", pages);
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().sku()).isEqualTo("M-100");
+        assertThat(extracted.items().getFirst().itemName()).isEqualTo("不锈钢截止阀");
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+
+        // Putting the item name "不锈钢截止阀" into sku must be rejected with expected="M-100"
+        QuoteLineItem wrongNameAsSku = new QuoteLineItem(
+                1, "不锈钢截止阀", "不锈钢截止阀",
+                new BigDecimal("10"), "个", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "不锈钢截止阀 | M-100 | 10 | 个 | 80.00 | 800.00"),
+                false, null);
+        List<ValidationIssue> wrongSkuIssues = validator.validate(
+                new QuoteCandidate(extracted.header(), List.of(wrongNameAsSku)), pages);
+        assertThat(wrongSkuIssues).extracting(ValidationIssue::ruleId)
+                .containsExactly(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(wrongSkuIssues.getFirst().expected()).isEqualTo("M-100");
+
+        // Standalone "型号" before "物料编码" must still let "物料编码" win as SKU
+        String modelBeforeCode = """
+                币种: CNY
+                型号 | 物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                DN50 | M-200 | 球阀 | 5 | 个 | 60.00 | 300.00
+                """;
+        List<ParsedPage> modelBeforeCodePages = List.of(new ParsedPage(1, modelBeforeCode));
+        QuoteCandidate modelBeforeExtracted = extractor.extract("doc_mbc", "SUP-MBC", modelBeforeCodePages);
+        assertThat(modelBeforeExtracted.items()).hasSize(1);
+        assertThat(modelBeforeExtracted.items().getFirst().sku()).isEqualTo("M-200");
+        assertThat(validator.validate(modelBeforeExtracted, modelBeforeCodePages)).isEmpty();
+
+        // When "型号" is the only code column (no "物料编码"), it still works as SKU fallback
+        String modelOnly = """
+                币种: CNY
+                品名 | 型号 | 数量 | 单位 | 单价 | 小计
+                球阀 | DN-50 | 5 | 个 | 60.00 | 300.00
+                """;
+        List<ParsedPage> modelOnlyPages = List.of(new ParsedPage(1, modelOnly));
+        QuoteCandidate modelOnlyExtracted = extractor.extract("doc_mo", "SUP-MO", modelOnlyPages);
+        assertThat(modelOnlyExtracted.items()).hasSize(1);
+        assertThat(modelOnlyExtracted.items().getFirst().sku()).isEqualTo("DN-50");
+        assertThat(validator.validate(modelOnlyExtracted, modelOnlyPages)).isEmpty();
+    }
+
+    @Test
+    void probeSecondPassPaths() {
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+
+        String dupPrefix = """
+                Commercial Quotation Q-DUP
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 850.00
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                """;
+        List<ParsedPage> dupPages = List.of(new ParsedPage(1, dupPrefix));
+        QuoteLineItem truncated = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", null,
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00"),
+                false, null);
+        System.out.println("DUP_TRUNC_ISSUES=" + validator.validate(
+                new QuoteCandidate(new QuoteHeader("Q-DUP", "2026-12-01", "USD"), List.of(truncated)), dupPages));
+
+        String summary = """
+                报价单 Q-SUM
+                币种: CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                A-1 | 螺栓 | 10 | 个 | 8.00 | 80.00
+                A-2 | 螺母 | 5 | 个 | 2.00 | 10.00
+                — | 合计 | 15 | 个 | 6.00 | 90.00
+                """;
+        List<ParsedPage> sumPages = List.of(new ParsedPage(1, summary));
+        QuoteCandidate sumExtracted = extractor.extract("doc_sum", "SUP-SUM", sumPages);
+        System.out.println("SUM_SKUS=" + sumExtracted.items().stream().map(QuoteLineItem::sku).toList());
+        System.out.println("SUM_NAMES=" + sumExtracted.items().stream().map(QuoteLineItem::itemName).toList());
+        System.out.println("SUM_ISSUES=" + validator.validate(sumExtracted, sumPages));
+
+        String summaryFirst = """
+                报价单 Q-SUM2
+                币种: CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                A-1 | 螺栓 | 10 | 个 | 8.00 | 80.00
+                合计 | 本页 | 10 | 个 | 8.00 | 80.00
+                """;
+        List<ParsedPage> sumFirstPages = List.of(new ParsedPage(1, summaryFirst));
+        QuoteCandidate sumFirst = extractor.extract("doc_sum2", "SUP-SUM2", sumFirstPages);
+        System.out.println("SUM_FIRST_SKUS=" + sumFirst.items().stream().map(QuoteLineItem::sku).toList());
+        System.out.println("SUM_FIRST_ISSUES=" + validator.validate(sumFirst, sumFirstPages));
+    }
+
     private static QuoteLineItem validLine1(int lineNo) {
         return new QuoteLineItem(
                 lineNo, "SKU-1001", "不锈钢阀门 DN50",

@@ -854,15 +854,42 @@ public class QuoteValidator {
         int currencyIdx = -1;
         int subtotalIdx = -1;
 
-        for (int i = 0; i < cells.size(); i++) {
-            String cell = UnitNormalizer.toHalfWidth(cells.get(i)).toLowerCase(Locale.ROOT);
-            if (skuIdx < 0 && matchesAny(cell,
-                    "sku", "物料编码", "商品编码", "编码", "货号", "料号", "型号",
+        List<String> normalizedCells = new ArrayList<>(cells.size());
+        for (String raw : cells) {
+            normalizedCells.add(UnitNormalizer.toHalfWidth(raw).toLowerCase(Locale.ROOT));
+        }
+
+        // Pass 1a: Strong SKU / item-code column keywords take strict precedence over spec/model columns
+        for (int i = 0; i < normalizedCells.size(); i++) {
+            String cell = normalizedCells.get(i);
+            if (matchesAny(cell,
+                    "sku", "物料编码", "商品编码", "产品编码", "编码", "货号", "料号",
                     "item code", "item no", "item number", "part no", "part number", "part #",
-                    "product code", "model no", "code")) {
+                    "product code", "code")) {
                 skuIdx = i;
-            } else if (nameIdx < 0 && matchesAny(cell,
-                    "品名", "商品名称", "物料名称", "产品名称", "名称", "规格", "description", "item name", "product")) {
+                break;
+            }
+        }
+        // Pass 1b: Weak fallback ("型号" / "model no") only when no explicit code column exists and cell is not a spec/name column
+        if (skuIdx < 0) {
+            for (int i = 0; i < normalizedCells.size(); i++) {
+                String cell = normalizedCells.get(i);
+                if (matchesAny(cell, "型号", "model no")
+                        && !matchesAny(cell, "规格", "品名", "名称", "description")) {
+                    skuIdx = i;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: Map remaining columns without colliding with the chosen SKU column
+        for (int i = 0; i < normalizedCells.size(); i++) {
+            if (i == skuIdx) {
+                continue;
+            }
+            String cell = normalizedCells.get(i);
+            if (nameIdx < 0 && matchesAny(cell,
+                    "品名", "商品名称", "物料名称", "产品名称", "名称", "规格型号", "规格", "description", "item name", "product")) {
                 nameIdx = i;
             } else if (qtyIdx < 0 && matchesAny(cell, "数量", "qty", "quantity")) {
                 qtyIdx = i;
