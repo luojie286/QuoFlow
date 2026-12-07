@@ -36,10 +36,10 @@ public class QuoteValidator {
             "(?:默认币种|结算币种|报价币种|默认币别|结算货币|币种|币别|货币|currency)\\s*[:：]\\s*([^\\r\\n|]+)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern NOTE_OR_FREIGHT_LINE_PATTERN = Pattern.compile(
-            "(?:备注|说明|运费|物流|快递|空运|历史|参考价|terms|notes?|remarks?|freight|shipping|delivery)",
+            "^(?:备注|说明|注|运费|物流|快递|空运|历史|参考价|terms|notes?|remarks?|freight|shipping|delivery)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SUMMARY_OR_NON_ITEM_ROW_PATTERN = Pattern.compile(
-            "(?:^|\\s)(?:合计|总计|小计合计|total|grand\\s*total|subtotal|备注|说明|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|page\\s*\\d+)(?:\\s|[:：(（]|$)",
+            "^(?:合计|总计|小计合计|小计|total|grand\\s*total|subtotal|备注|说明|注|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|continued|page\\s*\\d+)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ALPHANUMERIC_SKU_PATTERN =
             Pattern.compile("^[A-Za-z][A-Za-z0-9_.-]{1,31}$");
@@ -48,8 +48,10 @@ public class QuoteValidator {
     private static final Pattern ISO_DATE_PATTERN =
             Pattern.compile("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}$");
     private static final Pattern PURE_NUMERIC_CELL_PATTERN = Pattern.compile(
-            "^(?:(?<neg1>-)\\s*)?(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
-                    + "(?:(?<neg2>-)\\s*)?(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
+            "^(?:(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?\\(\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?<pnum>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*(?:元|美元|欧元|港币|日元)?\\s*\\)$"
+                    + "|^(?:(?<neg1>-)\\s*)?(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?:(?<neg2>-)\\s*)?(?<num>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
                     + "(?:元|美元|欧元|港币|日元)?(?:\\s*/\\s*[^\\s|]+|\\s+per\\s+[A-Za-z]+)?$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PRICE_WITH_DENOMINATOR_PATTERN = Pattern.compile(
@@ -276,11 +278,12 @@ public class QuoteValidator {
 
         // Layer 2: Evidence existence (V003) & field-level consistency (SKU + V004-V007)
         boolean evidenceFoundOnPage = false;
+        String normalizedQuote = "";
         if (hasEvidenceQuote) {
             int pageNo = item.evidence().pageNo();
             String quote = item.evidence().quote();
             String normalizedPage = normalizedPageTexts.get(pageNo);
-            String normalizedQuote = UnitNormalizer.normalizeForEvidenceMatch(quote);
+            normalizedQuote = UnitNormalizer.normalizeForEvidenceMatch(quote);
             if (normalizedPage == null) {
                 issues.add(ValidationIssue.error(
                         RULE_V003_EVIDENCE_NOT_FOUND,
@@ -324,12 +327,29 @@ public class QuoteValidator {
 
         if (evidenceFoundOnPage) {
             String quote = item.evidence().quote();
-            TableColumns pageCols = docContext.columnsByPage().get(item.evidence().pageNo());
-            evidenceRow = parseEvidenceRow(quote, pageCols);
+            int pageNo = item.evidence().pageNo();
+            PageLineInfo matchedPageLine = findMatchingPageLine(docContext, pageNo, normalizedQuote);
+            TableColumns lineCols = matchedPageLine != null ? matchedPageLine.activeColumns() : null;
+            // Use the full un-truncated source table line when matched on the page so trailing subtotal / SKU cannot be omitted
+            String authoritativeLine = matchedPageLine != null ? matchedPageLine.rawLine() : quote;
+
+            evidenceRow = parseEvidenceRow(authoritativeLine, lineCols, docContext.headerCurrency());
             quoteNumbers = UnitNormalizer.extractNumbersFromEvidence(quote);
 
+            // Detect blank/missing column cells in a structured table row (e.g. blank unit_price causing subtotal shift)
+            if (evidenceRow.missingTableColumn()) {
+                issues.add(ValidationIssue.error(
+                        RULE_V002_REQUIRED_FIELD_OR_TYPE,
+                        lineNo,
+                        "evidence.quote",
+                        "原文表格行缺失列单元格（期望 " + lineCols.columnCount() + " 列，实际 "
+                                + evidenceRow.actualColumnCount() + " 列），可能缺失单价/单位等必填项",
+                        lineCols.columnCount() + " columns",
+                        evidenceRow.actualColumnCount() + " columns"));
+            }
+
             // SKU ownership check against evidence row
-            if (skuNonBlank && !skuMatchesEvidence(item.sku(), quote, evidenceRow)) {
+            if (skuNonBlank && !skuMatchesEvidence(item.sku(), authoritativeLine, evidenceRow)) {
                 issues.add(ValidationIssue.error(
                         RULE_V003_EVIDENCE_NOT_FOUND,
                         lineNo,
@@ -396,7 +416,7 @@ public class QuoteValidator {
                 }
             }
 
-            // V007: Currency consistency (line evidence first, fallback to explicit document header settlement currency)
+            // V007: Currency consistency (line evidence with document JPY hint first, then explicit header currency)
             if (itemCurrencyOpt.isPresent()) {
                 Set<CurrencyCode> quoteCurrencies = evidenceRow.lineCurrencies();
                 if (!quoteCurrencies.isEmpty()) {
@@ -467,7 +487,7 @@ public class QuoteValidator {
                 }
             }
         } else if (item.lineSubtotal() == null && evidenceFoundOnPage && evidenceSubtotal != null) {
-            // Omitting lineSubtotal cannot bypass a negative or arithmetically wrong printed subtotal!
+            // Omitting lineSubtotal (or truncating evidence before subtotal) cannot bypass a negative or wrong printed subtotal
             if (evidenceSubtotal.compareTo(BigDecimal.ZERO) < 0) {
                 issues.add(ValidationIssue.error(
                         RULE_V002_REQUIRED_FIELD_OR_TYPE,
@@ -487,7 +507,7 @@ public class QuoteValidator {
                             "原文存在算错小计（" + item.quantity().toPlainString() + " * "
                                     + item.unitPrice().toPlainString() + " = " + computed.toPlainString()
                                     + "，但原单小计为 " + evidenceSubtotal.toPlainString()
-                                    + "），不可通过漏填小计绕过，须保留原单小计并走人工覆盖流程",
+                                    + "），不可通过漏填小计或截断证据绕过，须保留原单小计并走人工覆盖流程",
                             evidenceSubtotal.toPlainString(),
                             "null"));
                 }
@@ -496,12 +516,12 @@ public class QuoteValidator {
     }
 
     private DocumentTableContext analyzePages(List<ParsedPage> pages) {
-        Map<Integer, TableColumns> columnsByPage = new HashMap<>();
+        Map<Integer, List<PageLineInfo>> linesByPage = new HashMap<>();
         List<ExpectedTableRow> expectedRows = new ArrayList<>();
         Set<CurrencyCode> explicitHeaderCurrencies = EnumSet.noneOf(CurrencyCode.class);
 
         if (pages == null || pages.isEmpty()) {
-            return new DocumentTableContext(columnsByPage, null, expectedRows);
+            return new DocumentTableContext(linesByPage, null, expectedRows);
         }
 
         TableColumns activeColumns = null;
@@ -512,16 +532,14 @@ public class QuoteValidator {
             List<String> lines = page.lines() != null && !page.lines().isEmpty()
                     ? page.lines()
                     : (page.text() == null ? List.of() : List.of(page.text().split("\\R")));
-
-            if (activeColumns != null) {
-                columnsByPage.put(page.pageNo(), activeColumns);
-            }
+            List<PageLineInfo> pageLineInfos = new ArrayList<>(lines.size());
 
             for (String rawLine : lines) {
                 if (rawLine == null || rawLine.isBlank()) {
                     continue;
                 }
                 String trimmed = rawLine.trim();
+                String normalizedLine = UnitNormalizer.normalizeForEvidenceMatch(trimmed);
 
                 if (!NOTE_OR_FREIGHT_LINE_PATTERN.matcher(trimmed).find()) {
                     Matcher m = HEADER_CURRENCY_LABEL_PATTERN.matcher(trimmed);
@@ -532,6 +550,7 @@ public class QuoteValidator {
 
                 String[] rawCells = trimmed.split("\\|");
                 if (rawCells.length < 4) {
+                    pageLineInfos.add(new PageLineInfo(trimmed, normalizedLine, activeColumns));
                     continue;
                 }
                 List<String> cells = new ArrayList<>(rawCells.length);
@@ -542,7 +561,7 @@ public class QuoteValidator {
                 Optional<TableColumns> headerOpt = tryParseTableHeader(cells);
                 if (headerOpt.isPresent()) {
                     activeColumns = headerOpt.get();
-                    columnsByPage.put(page.pageNo(), activeColumns);
+                    pageLineInfos.add(new PageLineInfo(trimmed, normalizedLine, activeColumns));
                     // Also check table header cells like "单价(USD)" or "Amount (CNY)"
                     for (String cell : cells) {
                         if (cell.contains("(") || cell.contains("（")) {
@@ -552,40 +571,82 @@ public class QuoteValidator {
                     continue;
                 }
 
+                pageLineInfos.add(new PageLineInfo(trimmed, normalizedLine, activeColumns));
                 if (activeColumns != null && isTableDataRow(trimmed, cells, activeColumns)) {
-                    String skuCell = cells.get(activeColumns.skuIdx());
+                    String skuCell = activeColumns.skuIdx() < cells.size()
+                            ? cells.get(activeColumns.skuIdx())
+                            : cells.getFirst();
                     expectedRows.add(new ExpectedTableRow(
                             page.pageNo(),
                             trimmed,
-                            UnitNormalizer.normalizeForEvidenceMatch(trimmed),
+                            normalizedLine,
                             skuCell));
                 }
             }
+            linesByPage.put(page.pageNo(), List.copyOf(pageLineInfos));
         }
 
         CurrencyCode headerCurrency = explicitHeaderCurrencies.size() == 1
                 ? explicitHeaderCurrencies.iterator().next()
                 : null;
-        return new DocumentTableContext(columnsByPage, headerCurrency, expectedRows);
+        return new DocumentTableContext(linesByPage, headerCurrency, expectedRows);
+    }
+
+    private static PageLineInfo findMatchingPageLine(
+            DocumentTableContext docContext, int pageNo, String normalizedQuote) {
+        if (normalizedQuote == null || normalizedQuote.isEmpty()) {
+            return null;
+        }
+        List<PageLineInfo> lines = docContext.linesByPage().get(pageNo);
+        if (lines == null || lines.isEmpty()) {
+            return null;
+        }
+        PageLineInfo exactMatch = null;
+        List<PageLineInfo> containingMatches = new ArrayList<>();
+        for (PageLineInfo info : lines) {
+            if (info.normalizedLine().equals(normalizedQuote)) {
+                exactMatch = info;
+                break;
+            }
+            if (info.normalizedLine().contains(normalizedQuote)) {
+                containingMatches.add(info);
+            }
+        }
+        if (exactMatch != null) {
+            return exactMatch;
+        }
+        if (containingMatches.size() == 1) {
+            return containingMatches.getFirst();
+        }
+        return null;
     }
 
     private static boolean isTableDataRow(String trimmedLine, List<String> cells, TableColumns cols) {
-        if (SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
-            return false;
+        if (cells.size() == cols.columnCount()) {
+            String skuCell = cells.get(cols.skuIdx());
+            if (looksLikeSkuToken(skuCell) && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(skuCell).find()) {
+                BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
+                BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
+                return qty != null || price != null;
+            }
+            if (SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
+                return false;
+            }
+            BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
+            BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
+            return !skuCell.isBlank() && qty != null && price != null;
         }
-        if (cells.size() != cols.columnCount()) {
-            return false;
+        // Also catch table rows that lost a column due to a blank cell (e.g. blank unit_price)
+        if (cells.size() == cols.columnCount() - 1 && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
+            String possibleSku = cols.skuIdx() == 0 ? cells.getFirst()
+                    : (cols.skuIdx() == cols.columnCount() - 1 ? cells.getLast() : null);
+            return possibleSku != null && looksLikeSkuToken(possibleSku);
         }
-        String skuCell = cells.get(cols.skuIdx());
-        BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
-        BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
-        if (looksLikeSkuToken(skuCell)) {
-            return qty != null || price != null;
-        }
-        return !skuCell.isBlank() && qty != null && price != null;
+        return false;
     }
 
-    private ParsedEvidenceRow parseEvidenceRow(String quote, TableColumns pageCols) {
+    private ParsedEvidenceRow parseEvidenceRow(
+            String quote, TableColumns pageCols, CurrencyCode documentCurrencyHint) {
         String half = UnitNormalizer.toHalfWidth(quote);
         String[] rawCells = half.split("\\|");
         List<String> cells = new ArrayList<>(rawCells.length);
@@ -620,10 +681,10 @@ public class QuoteValidator {
                 UnitNormalizer.normalizeCurrency(currencyCell).ifPresent(lineCurrencies::add);
             }
             if (priceCell != null) {
-                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(priceCell));
+                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(priceCell, documentCurrencyHint));
             }
             if (subtotalCell != null) {
-                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(subtotalCell));
+                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(subtotalCell, documentCurrencyHint));
             }
 
             return new ParsedEvidenceRow(
@@ -633,18 +694,31 @@ public class QuoteValidator {
                     expectedSubtotal,
                     billingUnits,
                     lineCurrencies,
-                    true);
+                    true,
+                    false,
+                    cells.size());
         }
+
+        boolean missingTableColumn = pageCols != null && cells.size() >= 2 && cells.size() < pageCols.columnCount();
 
         // Case B: Headerless / free-text evidence row
         String expectedSku = null;
         if (cells.size() >= 2) {
-            boolean firstIsSku = looksLikeSkuToken(cells.getFirst());
-            boolean lastIsSku = looksLikeSkuToken(cells.getLast());
-            if (firstIsSku && !lastIsSku) {
-                expectedSku = cells.getFirst();
-            } else if (!firstIsSku && lastIsSku) {
-                expectedSku = cells.getLast();
+            String first = cells.getFirst();
+            String last = cells.getLast();
+            boolean firstAlphaSku = isAlphanumericSkuToken(first);
+            boolean lastAlphaSku = isAlphanumericSkuToken(last);
+            if (firstAlphaSku && !lastAlphaSku) {
+                expectedSku = first;
+            } else if (!firstAlphaSku && lastAlphaSku) {
+                expectedSku = last;
+            } else if (looksLikeSkuToken(first) && !looksLikeSkuToken(last)) {
+                expectedSku = first;
+            } else if (!looksLikeSkuToken(first) && looksLikeSkuToken(last)) {
+                expectedSku = last;
+            } else if (looksLikeSkuToken(first) && cells.size() >= 4 && !looksLikeSkuToken(cells.get(1))) {
+                // Standard left-to-right layout with pure-numeric SKU on left and numeric subtotal on right
+                expectedSku = first;
             }
         }
 
@@ -668,10 +742,10 @@ public class QuoteValidator {
             int priceDenomCellIndex = -1;
             for (int i = 0; i < cells.size(); i++) {
                 String cell = cells.get(i);
-                if (i == 0 && looksLikeSkuToken(cell)) {
+                if (i == 0 && expectedSku != null && expectedSku.equals(cell)) {
                     continue;
                 }
-                if (i == cells.size() - 1 && looksLikeSkuToken(cell) && expectedSku != null) {
+                if (i == cells.size() - 1 && expectedSku != null && expectedSku.equals(cell)) {
                     continue;
                 }
                 if (unitCellIndex < 0 && UnitNormalizer.normalizeUnit(cell).isPresent()) {
@@ -731,7 +805,7 @@ public class QuoteValidator {
         }
 
         Set<CanonicalUnit> billingUnits = UnitNormalizer.extractUnitsFromEvidence(quote);
-        Set<CurrencyCode> lineCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(quote);
+        Set<CurrencyCode> lineCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(quote, documentCurrencyHint);
         return new ParsedEvidenceRow(
                 expectedSku,
                 expectedQty,
@@ -739,7 +813,9 @@ public class QuoteValidator {
                 expectedSubtotal,
                 billingUnits,
                 lineCurrencies,
-                false);
+                false,
+                missingTableColumn,
+                cells.size());
     }
 
     private static boolean skuMatchesEvidence(String candidateSku, String quote, ParsedEvidenceRow row) {
@@ -751,15 +827,20 @@ public class QuoteValidator {
             return normCandidate.equals(normalizeSkuToken(row.expectedSku()));
         }
         if (row.expectedSku() != null && !row.expectedSku().isBlank()) {
-            if (normCandidate.equals(normalizeSkuToken(row.expectedSku()))) {
-                return true;
-            }
-            // If evidence clearly has a distinct SKU cell, do not allow binding to another SKU
-            return false;
+            return normCandidate.equals(normalizeSkuToken(row.expectedSku()));
         }
         String halfQuote = UnitNormalizer.toHalfWidth(quote);
+        if (halfQuote.contains("|")) {
+            for (String cell : halfQuote.split("\\|")) {
+                if (normCandidate.equals(normalizeSkuToken(cell))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        // Hyphen/underscore are part of SKU codes, so "101" must NEVER match the suffix of "PN-101"
         Pattern bounded = Pattern.compile(
-                "(?<![A-Za-z0-9])" + Pattern.quote(normCandidate) + "(?![A-Za-z0-9])",
+                "(?<![A-Za-z0-9_-])" + Pattern.quote(normCandidate) + "(?![A-Za-z0-9_-])",
                 Pattern.CASE_INSENSITIVE);
         return bounded.matcher(halfQuote).find();
     }
@@ -775,9 +856,13 @@ public class QuoteValidator {
 
         for (int i = 0; i < cells.size(); i++) {
             String cell = UnitNormalizer.toHalfWidth(cells.get(i)).toLowerCase(Locale.ROOT);
-            if (skuIdx < 0 && matchesAny(cell, "sku", "物料编码", "商品编码", "编码", "货号", "料号", "item code", "part no", "code")) {
+            if (skuIdx < 0 && matchesAny(cell,
+                    "sku", "物料编码", "商品编码", "编码", "货号", "料号", "型号",
+                    "item code", "item no", "item number", "part no", "part number", "part #",
+                    "product code", "model no", "code")) {
                 skuIdx = i;
-            } else if (nameIdx < 0 && matchesAny(cell, "品名", "商品名称", "物料名称", "产品名称", "名称", "规格", "description", "item name", "product")) {
+            } else if (nameIdx < 0 && matchesAny(cell,
+                    "品名", "商品名称", "物料名称", "产品名称", "名称", "规格", "description", "item name", "product")) {
                 nameIdx = i;
             } else if (qtyIdx < 0 && matchesAny(cell, "数量", "qty", "quantity")) {
                 qtyIdx = i;
@@ -800,6 +885,24 @@ public class QuoteValidator {
         return cols.isValid() ? Optional.of(cols) : Optional.empty();
     }
 
+    private static boolean isAlphanumericSkuToken(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String half = UnitNormalizer.toHalfWidth(raw).trim();
+        if (ISO_DATE_PATTERN.matcher(half).matches()) {
+            return false;
+        }
+        if (ALPHANUMERIC_SKU_PATTERN.matcher(half).matches()) {
+            for (int i = 0; i < half.length(); i++) {
+                if (Character.isDigit(half.charAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static boolean looksLikeSkuToken(String raw) {
         if (raw == null || raw.isBlank()) {
             return false;
@@ -811,15 +914,7 @@ public class QuoteValidator {
         if (PURE_NUMERIC_SKU_PATTERN.matcher(half).matches()) {
             return true;
         }
-        if (ALPHANUMERIC_SKU_PATTERN.matcher(half).matches()) {
-            // Must contain at least one digit so plain words like "Description" or "PCS" are excluded
-            for (int i = 0; i < half.length(); i++) {
-                if (Character.isDigit(half.charAt(i))) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return isAlphanumericSkuToken(half);
     }
 
     private static String normalizeSkuToken(String sku) {
@@ -850,7 +945,11 @@ public class QuoteValidator {
         if (!m.matches()) {
             return null;
         }
-        String digits = m.group(3).replace(",", "");
+        String parenDigits = m.group("pnum");
+        if (parenDigits != null) {
+            return new BigDecimal("-" + parenDigits.replace(",", ""));
+        }
+        String digits = m.group("num").replace(",", "");
         boolean negative = m.group("neg1") != null || m.group("neg2") != null;
         return new BigDecimal(negative ? "-" + digits : digits);
     }
@@ -909,10 +1008,12 @@ public class QuoteValidator {
         }
     }
 
+    private record PageLineInfo(String rawLine, String normalizedLine, TableColumns activeColumns) {}
+
     private record ExpectedTableRow(int pageNo, String rawLine, String normalizedLine, String skuCell) {}
 
     private record DocumentTableContext(
-            Map<Integer, TableColumns> columnsByPage,
+            Map<Integer, List<PageLineInfo>> linesByPage,
             CurrencyCode headerCurrency,
             List<ExpectedTableRow> expectedTableRows) {}
 
@@ -923,7 +1024,9 @@ public class QuoteValidator {
             BigDecimal expectedSubtotal,
             Set<CanonicalUnit> billingUnits,
             Set<CurrencyCode> lineCurrencies,
-            boolean exactHeaderMatched) {}
+            boolean exactHeaderMatched,
+            boolean missingTableColumn,
+            int actualColumnCount) {}
 
     private record NumericCell(int index, BigDecimal value, boolean hasPriceDenominator) {}
 }

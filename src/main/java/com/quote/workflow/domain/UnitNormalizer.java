@@ -27,7 +27,9 @@ public final class UnitNormalizer {
                     "(?<![A-Za-z0-9])(?!USD\\d|CNY\\d|RMB\\d|EUR\\d|HKD\\d|JPY\\d)[A-Za-z]{1,8}\\d+[A-Za-z0-9-]*(?![A-Za-z0-9.])",
                     Pattern.CASE_INSENSITIVE);
     private static final Pattern NUMBER_PATTERN = Pattern.compile(
-            "(?:(?<![\\dA-Za-z])(?<neg>-)(?:\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?)?"
+            "(?:(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?\\(\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?<pnum>(?<!\\d)\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*(?:元|美元|欧元|港币|日元)?\\s*\\)"
+                    + "|(?:(?<![\\dA-Za-z])(?<neg>-)(?:\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?)?"
                     + "(?<num>(?<!\\d)\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)",
             Pattern.CASE_INSENSITIVE);
 
@@ -143,6 +145,11 @@ public final class UnitNormalizer {
         List<BigDecimal> numbers = new ArrayList<>();
         Matcher matcher = NUMBER_PATTERN.matcher(cleaned);
         while (matcher.find()) {
+            String parenDigits = matcher.group("pnum");
+            if (parenDigits != null) {
+                numbers.add(new BigDecimal("-" + parenDigits.replace(",", "")));
+                continue;
+            }
             String digits = matcher.group("num").replace(",", "");
             boolean negative = matcher.group("neg") != null;
             numbers.add(new BigDecimal(negative ? "-" + digits : digits));
@@ -203,6 +210,10 @@ public final class UnitNormalizer {
     }
 
     public static Set<CurrencyCode> extractCurrenciesFromEvidence(String quote) {
+        return extractCurrenciesFromEvidence(quote, null);
+    }
+
+    public static Set<CurrencyCode> extractCurrenciesFromEvidence(String quote, CurrencyCode documentCurrencyHint) {
         EnumSet<CurrencyCode> found = EnumSet.noneOf(CurrencyCode.class);
         if (quote == null || quote.isBlank()) {
             return found;
@@ -232,7 +243,11 @@ public final class UnitNormalizer {
             found.add(CurrencyCode.CNY);
         }
         if (working.indexOf('¥') >= 0 && !found.contains(CurrencyCode.JPY)) {
-            found.add(CurrencyCode.CNY);
+            if (documentCurrencyHint == CurrencyCode.JPY && !found.contains(CurrencyCode.CNY)) {
+                found.add(CurrencyCode.JPY);
+            } else {
+                found.add(CurrencyCode.CNY);
+            }
         }
         return found;
     }
