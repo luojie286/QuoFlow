@@ -41,6 +41,10 @@ public class QuoteValidator {
     private static final Pattern SUMMARY_OR_NON_ITEM_ROW_PATTERN = Pattern.compile(
             "^(?:合计|总计|小计合计|小计|total|grand\\s*total|subtotal|备注|说明|注|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|continued|page\\s*\\d+)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern SUMMARY_CELL_EXACT_PATTERN = Pattern.compile(
+            "^(?:合计|总计|小计|小计合计|本页小计|本页合计|累计|金额合计|总金额|总计金额|total|grand\\s*total|sub\\s*total|subtotal|page\\s*total|total\\s*amount)"
+                    + "(?:\\s*[(（][^()（）]{1,20}[)）])?\\s*[:：]?$",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern ALPHANUMERIC_SKU_PATTERN =
             Pattern.compile("^[A-Za-z][A-Za-z0-9_.-]{1,31}$");
     private static final Pattern PURE_NUMERIC_SKU_PATTERN =
@@ -135,22 +139,59 @@ public class QuoteValidator {
             validateLineItem(item, seenLineNos, normalizedPageTexts, docContext, coveredQuotesByPage, issues);
         }
 
-        // Whole-document table completeness check: catch silently dropped rows from structured quotation tables
+        // Whole-document table completeness check (1-to-1 consumption so 1 item cannot cover 2 table rows)
         if (!docContext.expectedTableRows().isEmpty()) {
+            Map<Integer, List<ExpectedTableRow>> expectedByPage = new HashMap<>();
             for (ExpectedTableRow expectedRow : docContext.expectedTableRows()) {
-                List<String> pageQuotes = coveredQuotesByPage.getOrDefault(expectedRow.pageNo(), List.of());
-                boolean covered = pageQuotes.stream().anyMatch(q ->
-                        !q.isEmpty() && (expectedRow.normalizedLine().contains(q)
-                                || q.contains(expectedRow.normalizedLine())));
-                if (!covered) {
-                    issues.add(ValidationIssue.error(
-                            RULE_V003_EVIDENCE_NOT_FOUND,
-                            null,
-                            "items",
-                            "第 " + expectedRow.pageNo() + " 页表格存在未被抽取的报价明细行（SKU="
-                                    + expectedRow.skuCell() + "），无法确认抽取完整性",
-                            expectedRow.rawLine(),
-                            "MISSING_ROW"));
+                expectedByPage.computeIfAbsent(expectedRow.pageNo(), k -> new ArrayList<>()).add(expectedRow);
+            }
+            for (Map.Entry<Integer, List<ExpectedTableRow>> entry : expectedByPage.entrySet()) {
+                int pageNo = entry.getKey();
+                List<ExpectedTableRow> pageExpected = entry.getValue();
+                List<String> pageQuotes = coveredQuotesByPage.getOrDefault(pageNo, List.of());
+                boolean[] rowCovered = new boolean[pageExpected.size()];
+                boolean[] quoteUsed = new boolean[pageQuotes.size()];
+
+                // Pass 1: exact 1-to-1 line matches first
+                for (int r = 0; r < pageExpected.size(); r++) {
+                    String expectedNorm = pageExpected.get(r).normalizedLine();
+                    for (int q = 0; q < pageQuotes.size(); q++) {
+                        if (!quoteUsed[q] && expectedNorm.equals(pageQuotes.get(q))) {
+                            rowCovered[r] = true;
+                            quoteUsed[q] = true;
+                            break;
+                        }
+                    }
+                }
+                // Pass 2: 1-to-1 containment matches for remaining rows
+                for (int r = 0; r < pageExpected.size(); r++) {
+                    if (rowCovered[r]) {
+                        continue;
+                    }
+                    String expectedNorm = pageExpected.get(r).normalizedLine();
+                    for (int q = 0; q < pageQuotes.size(); q++) {
+                        String quoteNorm = pageQuotes.get(q);
+                        if (!quoteUsed[q] && !quoteNorm.isEmpty()
+                                && (expectedNorm.contains(quoteNorm) || quoteNorm.contains(expectedNorm))) {
+                            rowCovered[r] = true;
+                            quoteUsed[q] = true;
+                            break;
+                        }
+                    }
+                }
+
+                for (int r = 0; r < pageExpected.size(); r++) {
+                    if (!rowCovered[r]) {
+                        ExpectedTableRow missing = pageExpected.get(r);
+                        issues.add(ValidationIssue.error(
+                                RULE_V003_EVIDENCE_NOT_FOUND,
+                                null,
+                                "items",
+                                "第 " + missing.pageNo() + " 页表格存在未被抽取的报价明细行（SKU="
+                                        + missing.skuCell() + "），无法确认抽取完整性",
+                                missing.rawLine(),
+                                "MISSING_ROW"));
+                    }
                 }
             }
         }
@@ -186,14 +227,14 @@ public class QuoteValidator {
                     String.valueOf(lineNo)));
         }
 
-        boolean skuNonBlank = item.sku() != null && !item.sku().isBlank();
+        boolean skuNonBlank = item.sku() != null && !item.sku().isBlank() && containsLetterOrDigit(item.sku());
         if (!skuNonBlank) {
             issues.add(ValidationIssue.error(
                     RULE_V002_REQUIRED_FIELD_OR_TYPE,
                     lineNo,
                     "sku",
-                    "商品编号(sku)不能为空",
-                    "non-blank",
+                    "商品编号(sku)不能为空或纯符号占位符",
+                    "non-blank alphanumeric/code",
                     String.valueOf(item.sku())));
         }
 
@@ -328,7 +369,18 @@ public class QuoteValidator {
         if (evidenceFoundOnPage) {
             String quote = item.evidence().quote();
             int pageNo = item.evidence().pageNo();
-            PageLineInfo matchedPageLine = findMatchingPageLine(docContext, pageNo, normalizedQuote);
+            PageLineLookup lookup = findMatchingPageLine(docContext, pageNo, normalizedQuote);
+            if (lookup.ambiguous()) {
+                issues.add(ValidationIssue.error(
+                        RULE_V003_EVIDENCE_NOT_FOUND,
+                        lineNo,
+                        "evidence.quote",
+                        "原文证据片段在第 " + pageNo + " 页同时匹配到 " + lookup.ambiguousCount()
+                                + " 条不同原文行（疑似截断遗漏小计等字段），无法唯一归属，请提供完整原文行",
+                        "unique full source line",
+                        quote));
+            }
+            PageLineInfo matchedPageLine = lookup.matchedLine();
             TableColumns lineCols = matchedPageLine != null ? matchedPageLine.activeColumns() : null;
             // Use the full un-truncated source table line when matched on the page so trailing subtotal / SKU cannot be omitted
             String authoritativeLine = matchedPageLine != null ? matchedPageLine.rawLine() : quote;
@@ -592,14 +644,14 @@ public class QuoteValidator {
         return new DocumentTableContext(linesByPage, headerCurrency, expectedRows);
     }
 
-    private static PageLineInfo findMatchingPageLine(
+    private static PageLineLookup findMatchingPageLine(
             DocumentTableContext docContext, int pageNo, String normalizedQuote) {
         if (normalizedQuote == null || normalizedQuote.isEmpty()) {
-            return null;
+            return PageLineLookup.none();
         }
         List<PageLineInfo> lines = docContext.linesByPage().get(pageNo);
         if (lines == null || lines.isEmpty()) {
-            return null;
+            return PageLineLookup.none();
         }
         PageLineInfo exactMatch = null;
         List<PageLineInfo> containingMatches = new ArrayList<>();
@@ -613,34 +665,79 @@ public class QuoteValidator {
             }
         }
         if (exactMatch != null) {
-            return exactMatch;
+            return PageLineLookup.unique(exactMatch);
         }
         if (containingMatches.size() == 1) {
-            return containingMatches.getFirst();
+            return PageLineLookup.unique(containingMatches.getFirst());
         }
-        return null;
+        if (containingMatches.size() > 1) {
+            // If all containing lines are identical duplicates, we can still safely expand to that full source line
+            String firstNorm = containingMatches.getFirst().normalizedLine();
+            boolean allIdentical = containingMatches.stream().allMatch(l -> l.normalizedLine().equals(firstNorm));
+            if (allIdentical) {
+                return PageLineLookup.unique(containingMatches.getFirst());
+            }
+            // Truncated snippet ambiguously matches multiple distinct lines (e.g. "... | 850.00" vs "... | 800.00")
+            return PageLineLookup.ambiguous(containingMatches.size());
+        }
+        return PageLineLookup.none();
     }
 
     private static boolean isTableDataRow(String trimmedLine, List<String> cells, TableColumns cols) {
         if (cells.size() == cols.columnCount()) {
             String skuCell = cells.get(cols.skuIdx());
-            if (looksLikeSkuToken(skuCell) && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(skuCell).find()) {
+            if (looksLikeSkuToken(skuCell)
+                    && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(skuCell).find()
+                    && !isSummaryCell(skuCell)) {
                 BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
                 BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
                 return qty != null || price != null;
             }
-            if (SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
+            if (SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find() || containsSummaryCell(cells)) {
+                return false;
+            }
+            if (!containsLetterOrDigit(skuCell)) {
                 return false;
             }
             BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
             BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
-            return !skuCell.isBlank() && qty != null && price != null;
+            return qty != null && price != null;
         }
         // Also catch table rows that lost a column due to a blank cell (e.g. blank unit_price)
-        if (cells.size() == cols.columnCount() - 1 && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
+        if (cells.size() == cols.columnCount() - 1
+                && !SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()
+                && !containsSummaryCell(cells)) {
             String possibleSku = cols.skuIdx() == 0 ? cells.getFirst()
                     : (cols.skuIdx() == cols.columnCount() - 1 ? cells.getLast() : null);
             return possibleSku != null && looksLikeSkuToken(possibleSku);
+        }
+        return false;
+    }
+
+    private static boolean isSummaryCell(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return false;
+        }
+        return SUMMARY_CELL_EXACT_PATTERN.matcher(UnitNormalizer.toHalfWidth(cell).trim()).matches();
+    }
+
+    private static boolean containsSummaryCell(List<String> cells) {
+        for (String cell : cells) {
+            if (isSummaryCell(cell)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsLetterOrDigit(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isLetterOrDigit(text.charAt(i))) {
+                return true;
+            }
         }
         return false;
     }
@@ -1036,6 +1133,20 @@ public class QuoteValidator {
     }
 
     private record PageLineInfo(String rawLine, String normalizedLine, TableColumns activeColumns) {}
+
+    private record PageLineLookup(PageLineInfo matchedLine, boolean ambiguous, int ambiguousCount) {
+        static PageLineLookup none() {
+            return new PageLineLookup(null, false, 0);
+        }
+
+        static PageLineLookup unique(PageLineInfo line) {
+            return new PageLineLookup(line, false, 0);
+        }
+
+        static PageLineLookup ambiguous(int count) {
+            return new PageLineLookup(null, true, count);
+        }
+    }
 
     private record ExpectedTableRow(int pageNo, String rawLine, String normalizedLine, String skuCell) {}
 

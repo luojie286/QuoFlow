@@ -57,6 +57,10 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
     private static final Pattern SUMMARY_ROW_PATTERN = Pattern.compile(
             "^(?:合计|总计|小计合计|小计|total|grand\\s*total|subtotal|备注|说明|注|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|continued|page\\s*\\d+)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern SUMMARY_CELL_EXACT_PATTERN = Pattern.compile(
+            "^(?:合计|总计|小计|小计合计|本页小计|本页合计|累计|金额合计|总金额|总计金额|total|grand\\s*total|sub\\s*total|subtotal|page\\s*total|total\\s*amount)"
+                    + "(?:\\s*[(（][^()（）]{1,20}[)）])?\\s*[:：]?$",
+            Pattern.CASE_INSENSITIVE);
 
     private record ColumnMap(
             int columnCount,
@@ -319,7 +323,9 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
         BigDecimal unitPrice = extractFirstNumber(priceCell);
 
         boolean validSku = looksLikeSku(sku);
-        boolean nonBlankTableRow = sku != null && !sku.isBlank()
+        boolean nonBlankTableRow = containsLetterOrDigit(sku)
+                && !isSummaryCell(sku)
+                && !isSummaryCell(itemName)
                 && cells.size() == cols.columnCount()
                 && quantity != null && unitPrice != null;
         if (!validSku && !nonBlankTableRow) {
@@ -523,11 +529,46 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
     private static boolean isSummaryOrNoteRow(String line, List<String> cells, ColumnMap cols) {
         if (cols != null && cols.skuIdx() < cells.size()) {
             String skuCell = cells.get(cols.skuIdx());
-            if (looksLikeSku(skuCell) && !SUMMARY_ROW_PATTERN.matcher(skuCell).find()) {
+            if (looksLikeSku(skuCell)
+                    && !SUMMARY_ROW_PATTERN.matcher(skuCell).find()
+                    && !isSummaryCell(skuCell)) {
                 return false;
             }
+            if (containsSummaryCell(cells)) {
+                return true;
+            }
+        } else if (!cells.isEmpty() && !looksLikeSku(cells.getFirst()) && containsSummaryCell(cells)) {
+            return true;
         }
         return SUMMARY_ROW_PATTERN.matcher(line).find();
+    }
+
+    private static boolean isSummaryCell(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return false;
+        }
+        return SUMMARY_CELL_EXACT_PATTERN.matcher(UnitNormalizer.toHalfWidth(cell).trim()).matches();
+    }
+
+    private static boolean containsSummaryCell(List<String> cells) {
+        for (String cell : cells) {
+            if (isSummaryCell(cell)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean containsLetterOrDigit(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isLetterOrDigit(text.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean matchesAny(String text, String... keywords) {

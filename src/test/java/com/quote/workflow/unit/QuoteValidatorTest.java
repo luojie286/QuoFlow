@@ -661,50 +661,82 @@ class QuoteValidatorTest {
     }
 
     @Test
-    void probeSecondPassPaths() {
-        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
-
-        String dupPrefix = """
-                Commercial Quotation Q-DUP
+    void crRound4_ambiguousTruncatedEvidenceMatchingMultipleRowsIsBlockedAndOneToOneCoverageEnforced() {
+        String twoSimilarRows = """
                 Currency: USD
                 Item Code | Description | Qty | UOM | Unit Price | Amount
                 PN-101 | Control Valve | 10 | PCS | 80.00 | 850.00
                 PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
                 """;
-        List<ParsedPage> dupPages = List.of(new ParsedPage(1, dupPrefix));
-        QuoteLineItem truncated = new QuoteLineItem(
+        List<ParsedPage> pages = List.of(new ParsedPage(1, twoSimilarRows));
+        QuoteHeader usdHeader = new QuoteHeader("Q-AMBIG-01", "2026-12-01", "USD");
+
+        // 1 item with truncated evidence matching BOTH rows -> blocked for ambiguous evidence AND missing 2nd row
+        QuoteLineItem truncatedSingle = new QuoteLineItem(
                 1, "PN-101", "Control Valve",
                 new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", null,
                 new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00"),
                 false, null);
-        System.out.println("DUP_TRUNC_ISSUES=" + validator.validate(
-                new QuoteCandidate(new QuoteHeader("Q-DUP", "2026-12-01", "USD"), List.of(truncated)), dupPages));
+        List<ValidationIssue> issues = validator.validate(
+                new QuoteCandidate(usdHeader, List.of(truncatedSingle)), pages);
+        assertThat(issues).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(issues).extracting(ValidationIssue::field)
+                .contains("evidence.quote", "items");
 
-        String summary = """
-                报价单 Q-SUM
+        // Duplicate identical rows: 1 item must NOT satisfy 2 table rows, while 2 full items pass
+        String twoIdenticalRows = """
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                """;
+        List<ParsedPage> dupPages = List.of(new ParsedPage(1, twoIdenticalRows));
+        QuoteLineItem fullRow1 = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00"),
+                false, null);
+        QuoteLineItem fullRow2 = new QuoteLineItem(
+                2, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00"),
+                false, null);
+
+        assertThat(validator.validate(new QuoteCandidate(usdHeader, List.of(fullRow1)), dupPages))
+                .extracting(ValidationIssue::field)
+                .contains("items");
+        assertThat(validator.validate(new QuoteCandidate(usdHeader, List.of(fullRow1, fullRow2)), dupPages))
+                .isEmpty();
+    }
+
+    @Test
+    void crRound4_nonLeadingSummaryRowWithDashPlaceholderIsSkippedNotIngested() {
+        String pageText = """
                 币种: CNY
                 物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
                 A-1 | 螺栓 | 10 | 个 | 8.00 | 80.00
                 A-2 | 螺母 | 5 | 个 | 2.00 | 10.00
                 — | 合计 | 15 | 个 | 6.00 | 90.00
                 """;
-        List<ParsedPage> sumPages = List.of(new ParsedPage(1, summary));
-        QuoteCandidate sumExtracted = extractor.extract("doc_sum", "SUP-SUM", sumPages);
-        System.out.println("SUM_SKUS=" + sumExtracted.items().stream().map(QuoteLineItem::sku).toList());
-        System.out.println("SUM_NAMES=" + sumExtracted.items().stream().map(QuoteLineItem::itemName).toList());
-        System.out.println("SUM_ISSUES=" + validator.validate(sumExtracted, sumPages));
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
 
-        String summaryFirst = """
-                报价单 Q-SUM2
-                币种: CNY
-                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
-                A-1 | 螺栓 | 10 | 个 | 8.00 | 80.00
-                合计 | 本页 | 10 | 个 | 8.00 | 80.00
-                """;
-        List<ParsedPage> sumFirstPages = List.of(new ParsedPage(1, summaryFirst));
-        QuoteCandidate sumFirst = extractor.extract("doc_sum2", "SUP-SUM2", sumFirstPages);
-        System.out.println("SUM_FIRST_SKUS=" + sumFirst.items().stream().map(QuoteLineItem::sku).toList());
-        System.out.println("SUM_FIRST_ISSUES=" + validator.validate(sumFirst, sumFirstPages));
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_sum", "SUP-SUM", pages);
+        assertThat(extracted.items()).hasSize(2);
+        assertThat(extracted.items()).extracting(QuoteLineItem::sku).containsExactly("A-1", "A-2");
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+
+        // Even if an extractor mistakenly emits the "— | 合计" row, QuoteValidator rejects placeholder SKU "—"
+        QuoteLineItem bogusSummaryItem = new QuoteLineItem(
+                3, "—", "合计",
+                new BigDecimal("15"), "个", new BigDecimal("6.00"), "CNY", new BigDecimal("90.00"),
+                new EvidenceSpan(1, "— | 合计 | 15 | 个 | 6.00 | 90.00"),
+                false, null);
+        List<QuoteLineItem> withBogus = List.of(extracted.items().get(0), extracted.items().get(1), bogusSummaryItem);
+        assertThat(validator.validate(new QuoteCandidate(extracted.header(), withBogus), pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
     }
 
     private static QuoteLineItem validLine1(int lineNo) {
