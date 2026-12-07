@@ -1,0 +1,34 @@
+server:
+  port: ${SERVER_PORT:8080}
+
+spring:
+  application:
+    name: quote-ingestion-workflow
+  autoconfigure:
+    exclude:
+      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
+  servlet:
+    multipart:
+      max-file-size: 20MB
+      max-request-size: 25MB
+
+app:
+  data-dir: ${APP_DATA_DIR:./data}
+  sqlite-path: ${APP_SQLITE_PATH:./data/workflow.db}
+  max-file-size-bytes: 20971520
+  temporal:
+    mode: ${APP_TEMPORAL_MODE:remote}
+    target: ${TEMPORAL_ADDRESS:127.0.0.1:7233}
+    namespace: ${TEMPORAL_NAMESPACE:default}
+    task-queue: ${TEMPORAL_TASK_QUEUE:quote-ingestion-queue}
+    auto-start-worker: ${APP_TEMPORAL_AUTO_START_WORKER:false}
+  workflow:
+    review-timeout-seconds: ${APP_REVIEW_TIMEOUT_SECONDS:604800}
+  extractor:
+    mode: ${APP_EXTRACTOR_MODE:fake}
+  llm:
+    base-url: ${LLM_BASE_URL:https://api.openai.com/v1}
+    api-key: ${LLM_API_KEY:}
+    model: ${LLM_MODEL:gpt-4o-mini}
+    timeout-seconds: ${LLM_TIMEOUT_SECONDS:45}
+    use-strict-json-schema: ${LLM_USE_STRICT_JSON_SCHEMA:true}
