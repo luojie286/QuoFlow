@@ -46,6 +46,7 @@ import com.quote.workflow.temporal.WorkflowDtos.ParsePdfInput;
 import com.quote.workflow.temporal.WorkflowDtos.ParsePdfResult;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewInput;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
+import com.quote.workflow.temporal.WorkflowDtos.SyncReviewStateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import com.quote.workflow.temporal.WorkflowDtos.WorkflowInput;
@@ -788,6 +789,11 @@ class FaultRecoveryTest {
         public void markTerminalStatus(MarkTerminalStatusInput input) {
             delegate.markTerminalStatus(input);
         }
+
+        @Override
+        public SyncReviewStateResult syncReviewState(String jobId) {
+            return delegate.syncReviewState(jobId);
+        }
     }
 
     private static final class IngestSpyingQuoteActivities implements QuoteActivities {
@@ -851,6 +857,11 @@ class FaultRecoveryTest {
         @Override
         public void markTerminalStatus(MarkTerminalStatusInput input) {
             delegate.markTerminalStatus(input);
+        }
+
+        @Override
+        public SyncReviewStateResult syncReviewState(String jobId) {
+            return delegate.syncReviewState(jobId);
         }
     }
 }

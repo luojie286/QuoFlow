@@ -127,6 +127,18 @@ class UnitNormalizerTest {
                         new BigDecimal("5"),
                         new BigDecimal("-1250.50"),
                         new BigDecimal("-6252.50"));
+
+        // Accounting parenthesized negative amounts: (800.00), ($1,250.50), full-width （800.00）
+        List<BigDecimal> accountingNegatives = UnitNormalizer.extractNumbersFromEvidence(
+                "PN-101 | Control Valve (CNY) | 10 | PCS | 80.00 | (800.00) | ($1,250.50) | （50.00）");
+        assertThat(accountingNegatives)
+                .usingComparatorForType(BigDecimal::compareTo, BigDecimal.class)
+                .containsExactly(
+                        new BigDecimal("10"),
+                        new BigDecimal("80.00"),
+                        new BigDecimal("-800.00"),
+                        new BigDecimal("-1250.50"),
+                        new BigDecimal("-50.00"));
     }
 
     @Test
@@ -149,6 +161,12 @@ class UnitNormalizerTest {
                 .containsExactly(CurrencyCode.EUR);
         assertThat(UnitNormalizer.extractCurrenciesFromEvidence("JPY ¥5000"))
                 .containsExactly(CurrencyCode.JPY);
+        assertThat(UnitNormalizer.extractCurrenciesFromEvidence("￥80", CurrencyCode.JPY))
+                .containsExactly(CurrencyCode.JPY);
+        assertThat(UnitNormalizer.extractCurrenciesFromEvidence("￥80", null))
+                .containsExactly(CurrencyCode.CNY);
+        assertThat(UnitNormalizer.extractCurrenciesFromEvidence("RMB ￥80", CurrencyCode.JPY))
+                .containsExactly(CurrencyCode.CNY);
         assertThat(UnitNormalizer.extractCurrenciesFromEvidence("SKU-1 | 阀门 | 10 | 箱 | 80.00 | 800.00"))
                 .isEmpty();
     }

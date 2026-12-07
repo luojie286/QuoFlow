@@ -256,6 +256,39 @@ class SqliteQuoteRepositoryTest {
     }
 
     @Test
+    void crIssue07_lateParseOrValidationActivityWriteCannotRegressIngestedJobStatus() {
+        QuoteRepository.RegisterDocumentResult reg = repository.registerDocumentAndJob(
+                "SUP-001", "quote_late_parse.pdf", "late_parse_sha_001", 512, "uploads/late_parse_sha_001.pdf");
+        QuoteCandidate valid = sampleCandidate();
+
+        // Normal progression through INGESTED
+        repository.updateJobStatus(reg.job().id(), JobStatus.PARSING, null);
+        repository.updateParseResult(
+                reg.job().id(), reg.document().id(), 1, "artifacts/pages.json", JobStatus.EXTRACTING, null, List.of());
+        repository.updateValidationState(reg.job().id(), JobStatus.INGESTING, valid, List.of(), null);
+        QuoteRepository.IngestResult ingest = repository.ingestQuote(
+                reg.job().id(), reg.document().id(), "SUP-001", valid);
+
+        // Simulate late attempt 1 of parsePdf / validateQuote arriving AFTER INGESTED
+        repository.updateJobStatus(reg.job().id(), JobStatus.PARSING, null);
+        repository.updateParseResult(
+                reg.job().id(), reg.document().id(), 1, "artifacts/pages_stale.json",
+                JobStatus.EXTRACTING, null, List.of());
+        repository.updateValidationState(
+                reg.job().id(), JobStatus.NEEDS_REVIEW, candidateWithUnit("件"),
+                List.of(ValidationIssue.error("V006_EVIDENCE_UNIT_MISMATCH", 1, "unit", "stale", "BOX", "PIECE")),
+                "STALE_ERROR");
+        repository.updateJobStatus(reg.job().id(), JobStatus.EXPIRED, "LATE_EXPIRE");
+
+        QuoteRepository.JobRecord job = repository.findJobById(reg.job().id()).orElseThrow();
+        assertThat(job.status()).isEqualTo(JobStatus.INGESTED);
+        assertThat(job.batchId()).isEqualTo(ingest.batchId());
+        assertThat(job.failureReason()).isNull();
+        assertThat(job.issues()).isEmpty();
+        assertThat(job.candidate().items().getFirst().unit()).isEqualTo("箱");
+    }
+
+    @Test
     void localBlobStoreRoundTripsPdfAndArtifacts() {
         byte[] pdf = "%PDF-1.4\nhello".getBytes(StandardCharsets.UTF_8);
         BlobStore.StoredPdf stored = blobStore.storePdf(pdf);

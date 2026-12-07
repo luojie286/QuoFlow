@@ -43,6 +43,7 @@ import com.quote.workflow.temporal.WorkflowDtos.RecordReviewInput;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewCommand;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewUpdateResult;
+import com.quote.workflow.temporal.WorkflowDtos.SyncReviewStateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import com.quote.workflow.temporal.WorkflowDtos.WorkflowInput;
@@ -93,11 +94,15 @@ class QuoteWorkflowPathsTest {
     private LocalBlobStore blobStore;
     private FakeQuoteExtractor fakeExtractor;
     private volatile Function<ValidateQuoteInput, ValidateQuoteResult> validateInterceptor;
+    private volatile Function<RecordReviewInput, RecordReviewResult> recordReviewInterceptor;
+    private volatile Function<IngestQuoteInput, IngestQuoteResult> ingestInterceptor;
 
     @BeforeEach
     void setUp() {
         FaultInjector.reset();
         validateInterceptor = null;
+        recordReviewInterceptor = null;
+        ingestInterceptor = null;
         ObjectMapper objectMapper = JacksonConfig.createObjectMapper();
         DataSource dataSource = SqliteConfig.createSqliteDataSource(tempDir.resolve("workflow.db"));
         SqliteTransactionRunner txRunner = new SqliteTransactionRunner(dataSource);
@@ -571,6 +576,181 @@ class QuoteWorkflowPathsTest {
         }
     }
 
+    @Test
+    void crIssue08_recordReviewFailureAfterSqliteCommitReconcilesVersionWithoutSplitBrain() throws Exception {
+        byte[] pdf = TestPdfFactory.createStandardChineseQuotePdf("Q-CR-08");
+        fakeExtractor.onSupplierReturn("SUP-CR08", unitConflictCandidate("Q-CR-08"));
+
+        QuoteRepository.RegisterDocumentResult reg = registerPdf("SUP-CR08", "cr08.pdf", pdf);
+        QuoteIngestionWorkflow workflow = startAsync(reg, 604800);
+        awaitStatus(workflow, JobStatus.NEEDS_REVIEW);
+
+        QuoteActivitiesImpl realActivities = new QuoteActivitiesImpl(
+                blobStore, new PdfQuoteParser(), fakeExtractor, new QuoteValidator(), repository);
+        AtomicInteger commitThenFailCount = new AtomicInteger(0);
+        recordReviewInterceptor = input -> {
+            // Actually commit to SQLite first, then simulate crash before returning to Temporal on all 3 attempts
+            realActivities.recordReview(input);
+            commitThenFailCount.incrementAndGet();
+            throw new RuntimeException("Simulated failure after SQLite review commit");
+        };
+
+        QuoteService quoteService = newQuoteService();
+
+        // First submission exhausts 3 retries -> HTTP 503 REVIEW_PROCESSING_FAILED, SQLite already at version 1
+        assertThatThrownBy(() -> quoteService.submitReview(
+                reg.job().id(),
+                new ApiDtos.ReviewRequest(
+                        ReviewAction.SUBMIT_CORRECTIONS,
+                        "buyer_cr08",
+                        0,
+                        "req_cr08_1",
+                        "初次提交后模拟返回失败",
+                        validCandidate("Q-CR-08"))))
+                .isInstanceOf(ApiDtos.ApiException.class)
+                .satisfies(ex -> {
+                    ApiDtos.ApiException apiEx = (ApiDtos.ApiException) ex;
+                    assertThat(apiEx.getHttpStatus()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
+                    assertThat(apiEx.getErrorCode()).isEqualTo("REVIEW_PROCESSING_FAILED");
+                });
+        assertThat(commitThenFailCount.get()).isEqualTo(3);
+
+        // Clear fault; GET /jobs/{id} reports persisted review_version=1 with 1 audit record
+        recordReviewInterceptor = null;
+        ApiDtos.JobDetailResponse detail = quoteService.getJobDetail(reg.job().id());
+        assertThat(detail.status()).isEqualTo(JobStatus.NEEDS_REVIEW);
+        assertThat(detail.reviewVersion()).isEqualTo(1);
+        assertThat(detail.reviews()).hasSize(1);
+
+        // Submitting stale version 0 after SQLite committed version 1 must return 409 VERSION_CONFLICT
+        assertThatThrownBy(() -> quoteService.submitReview(
+                reg.job().id(),
+                new ApiDtos.ReviewRequest(
+                        ReviewAction.SUBMIT_CORRECTIONS,
+                        "buyer_cr08",
+                        0,
+                        "req_cr08_stale",
+                        "使用旧版本0重试",
+                        validCandidate("Q-CR-08"))))
+                .isInstanceOf(ApiDtos.ApiException.class)
+                .satisfies(ex -> {
+                    ApiDtos.ApiException apiEx = (ApiDtos.ApiException) ex;
+                    assertThat(apiEx.getHttpStatus()).isEqualTo(HttpStatus.CONFLICT);
+                    assertThat(apiEx.getErrorCode()).isEqualTo("VERSION_CONFLICT");
+                });
+
+        // Submitting with version=1 (matching GET /jobs/{id}) reconciles and succeeds cleanly -> INGESTED at version 2
+        ApiDtos.ReviewResponse ok = quoteService.submitReview(
+                reg.job().id(),
+                new ApiDtos.ReviewRequest(
+                        ReviewAction.SUBMIT_CORRECTIONS,
+                        "buyer_cr08",
+                        1,
+                        "req_cr08_2",
+                        "按查询返回的当前版本1继续提交",
+                        validCandidate("Q-CR-08")));
+        assertThat(ok.status()).isEqualTo(JobStatus.INGESTED);
+        assertThat(ok.validationPassed()).isTrue();
+        assertThat(ok.reviewVersion()).isEqualTo(2);
+        assertThat(ok.batchId()).startsWith("batch_");
+        assertThat(repository.findReviewsByJobId(reg.job().id())).hasSize(2);
+    }
+
+    @Test
+    void crIssue10_concurrentSameVersionReviewAfterSqliteIngestCommitStillReturnsVersionConflict() throws Exception {
+        byte[] pdf = TestPdfFactory.createStandardChineseQuotePdf("Q-CR-10");
+        fakeExtractor.onSupplierReturn("SUP-CR10", unitConflictCandidate("Q-CR-10"));
+
+        QuoteRepository.RegisterDocumentResult reg = registerPdf("SUP-CR10", "cr10.pdf", pdf);
+        QuoteIngestionWorkflow workflow = startAsync(reg, 604800);
+        awaitStatus(workflow, JobStatus.NEEDS_REVIEW);
+
+        QuoteActivitiesImpl realActivities = new QuoteActivitiesImpl(
+                blobStore, new PdfQuoteParser(), fakeExtractor, new QuoteValidator(), repository);
+        CountDownLatch committedInSqlite = new CountDownLatch(1);
+        CountDownLatch allowIngestReturn = new CountDownLatch(1);
+        ingestInterceptor = input -> {
+            // Commit INGESTED to SQLite first, then pause BEFORE returning to Temporal Workflow
+            IngestQuoteResult committed = realActivities.ingestQuote(input);
+            committedInSqlite.countDown();
+            try {
+                allowIngestReturn.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return committed;
+        };
+
+        QuoteService quoteService = newQuoteService();
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<ApiDtos.ReviewResponse> firstCall = pool.submit(() -> quoteService.submitReview(
+                    reg.job().id(),
+                    new ApiDtos.ReviewRequest(
+                            ReviewAction.SUBMIT_CORRECTIONS,
+                            "buyer_first",
+                            0,
+                            "req_cr10_first",
+                            "首笔合法修正正在入库返回前",
+                            validCandidate("Q-CR-10"))));
+
+            assertThat(committedInSqlite.await(5, TimeUnit.SECONDS)).isTrue();
+            // SQLite already shows INGESTED while first HTTP request is still in-flight!
+            assertThat(repository.findJobById(reg.job().id()).orElseThrow().status()).isEqualTo(JobStatus.INGESTED);
+
+            // Second concurrent same-version submission MUST return 409 VERSION_CONFLICT (NOT INVALID_JOB_STATE)
+            assertThatThrownBy(() -> quoteService.submitReview(
+                    reg.job().id(),
+                    new ApiDtos.ReviewRequest(
+                            ReviewAction.SUBMIT_CORRECTIONS,
+                            "buyer_second",
+                            0,
+                            "req_cr10_second",
+                            "并发同版本提交",
+                            validCandidate("Q-CR-10"))))
+                    .isInstanceOf(ApiDtos.ApiException.class)
+                    .satisfies(ex -> {
+                        ApiDtos.ApiException apiEx = (ApiDtos.ApiException) ex;
+                        assertThat(apiEx.getHttpStatus()).isEqualTo(HttpStatus.CONFLICT);
+                        assertThat(apiEx.getErrorCode()).isEqualTo("VERSION_CONFLICT");
+                    });
+
+            allowIngestReturn.countDown();
+            ApiDtos.ReviewResponse firstResult = firstCall.get(10, TimeUnit.SECONDS);
+            assertThat(firstResult.status()).isEqualTo(JobStatus.INGESTED);
+            assertThat(firstResult.reviewVersion()).isEqualTo(1);
+            assertThat(firstResult.batchId()).startsWith("batch_");
+        } finally {
+            allowIngestReturn.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private QuoteService newQuoteService() {
+        ObjectProvider<WorkflowClient> provider = new ObjectProvider<>() {
+            @Override
+            public WorkflowClient getObject(Object... args) {
+                return workflowClient;
+            }
+
+            @Override
+            public WorkflowClient getIfAvailable() {
+                return workflowClient;
+            }
+
+            @Override
+            public WorkflowClient getIfUnique() {
+                return workflowClient;
+            }
+
+            @Override
+            public WorkflowClient getObject() {
+                return workflowClient;
+            }
+        };
+        return new QuoteService(new AppProperties(), blobStore, repository, provider);
+    }
+
     private final class InterceptableQuoteActivities implements QuoteActivities {
         private final QuoteActivities delegate;
 
@@ -602,17 +782,36 @@ class QuoteWorkflowPathsTest {
 
         @Override
         public RecordReviewResult recordReview(RecordReviewInput input) {
+            Function<RecordReviewInput, RecordReviewResult> interceptor = recordReviewInterceptor;
+            if (interceptor != null) {
+                RecordReviewResult override = interceptor.apply(input);
+                if (override != null) {
+                    return override;
+                }
+            }
             return delegate.recordReview(input);
         }
 
         @Override
         public IngestQuoteResult ingestQuote(IngestQuoteInput input) {
+            Function<IngestQuoteInput, IngestQuoteResult> interceptor = ingestInterceptor;
+            if (interceptor != null) {
+                IngestQuoteResult override = interceptor.apply(input);
+                if (override != null) {
+                    return override;
+                }
+            }
             return delegate.ingestQuote(input);
         }
 
         @Override
         public void markTerminalStatus(MarkTerminalStatusInput input) {
             delegate.markTerminalStatus(input);
+        }
+
+        @Override
+        public SyncReviewStateResult syncReviewState(String jobId) {
+            return delegate.syncReviewState(jobId);
         }
     }
 

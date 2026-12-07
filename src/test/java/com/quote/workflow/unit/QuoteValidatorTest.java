@@ -419,6 +419,194 @@ class QuoteValidatorTest {
                 .containsExactly(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
     }
 
+    @Test
+    void crIssue01_blankUnitPriceCellDoesNotShiftSubtotalIntoUnitPrice() {
+        // 6-column table where unit price cell is blank -> PDF text extraction yields 5 cells
+        String pageText = """
+                Commercial Quotation Q-BLANK-PRICE
+                Currency: USD
+                SKU | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 800.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_bp", "SUP-BP", pages);
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().unitPrice()).isNull();
+        assertThat(validator.validate(extracted, pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
+
+        // Even if a candidate wrongly puts shifted subtotal 800.00 as unit_price, validator MUST block it
+        QuoteLineItem shiftedPrice = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("800.00"), "USD", null,
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 800.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(extracted.header(), List.of(shiftedPrice)), pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
+    }
+
+    @Test
+    void crIssue02_itemNameContainingTotalIsExtractedAndValidatedNotSkippedAsSummary() {
+        String pageText = """
+                Commercial Quotation Q-TOTAL-ITEM
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                PN-102 | Total Dissolved Solids Meter | 5 | PCS | 100.00 | 500.00
+                Grand Total: $1,300.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_total", "SUP-TOT", pages);
+        assertThat(extracted.items()).hasSize(2);
+        assertThat(extracted.items()).extracting(QuoteLineItem::sku).containsExactly("PN-101", "PN-102");
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+
+        // Dropping PN-102 MUST be caught by table completeness check
+        QuoteCandidate droppedSecond = new QuoteCandidate(extracted.header(), List.of(extracted.items().getFirst()));
+        assertThat(validator.validate(droppedSecond, pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+    }
+
+    @Test
+    void crIssue03_accountingParenthesizedNegativeSubtotalIsBlocked() {
+        String pageText = """
+                Commercial Quotation Q-PAREN-NEG
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | (800.00)
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_pneg", "SUP-PN", pages);
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().lineSubtotal()).isEqualByComparingTo("-800.00");
+        assertThat(validator.validate(extracted, pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
+
+        // Even if candidate forces positive +800.00, validator blocks it via V008
+        QuoteLineItem forcedPositive = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00 | (800.00)"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(extracted.header(), List.of(forcedPositive)), pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
+    }
+
+    @Test
+    void crIssue04_explicitJpyHeaderMapsYenSymbolToJpyNotCny() {
+        String pageText = """
+                Quotation Q-JPY-01
+                Currency: JPY
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | ￥80 | ￥800
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_jpy", "SUP-JPY", pages);
+        assertThat(extracted.header().defaultCurrency()).isEqualTo("JPY");
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().currency()).isEqualTo("JPY");
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+
+        // Candidate claiming CNY on an explicit JPY quotation must be rejected by V007
+        QuoteLineItem wrongCny = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80"), "CNY", new BigDecimal("800"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | ￥80 | ￥800"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(extracted.header(), List.of(wrongCny)), pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V007_EVIDENCE_CURRENCY_MISMATCH);
+    }
+
+    @Test
+    void crIssue05_truncatedEvidenceOmittingTrailingSubtotalStillCatchesArithmeticError() {
+        String pageText = """
+                Commercial Quotation Q-TRUNC-01
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 850.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, pageText));
+
+        // Truncated evidence omits "| 850.00" and candidate sets lineSubtotal=null -> MUST still trigger V008
+        QuoteLineItem truncated = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "USD", null,
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(new QuoteHeader("Q-TRUNC-01", "2026-12-01", "USD"), List.of(truncated)), pages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
+    }
+
+    @Test
+    void crIssue06_numericSuffixOfHyphenatedSkuCannotMatchFullSku() {
+        // With "Part Number" header
+        String withPartNumberHeader = """
+                Commercial Quotation Q-PN-01
+                Currency: USD
+                Part Number | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80 | 800
+                """;
+        QuoteLineItem suffixOnly = new QuoteLineItem(
+                1, "101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80"), "USD", new BigDecimal("800"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80 | 800"),
+                false, null);
+        List<ValidationIssue> issuesWithHeader = validator.validate(
+                new QuoteCandidate(new QuoteHeader("Q-PN-01", "2026-12-01", "USD"), List.of(suffixOnly)),
+                List.of(new ParsedPage(1, withPartNumberHeader)));
+        assertThat(issuesWithHeader).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(issuesWithHeader).extracting(ValidationIssue::field).contains("sku");
+
+        // Even without any table header, "101" must NOT match inside "PN-101"
+        String headerless = "Quotation Q-PN-02 USD\nPN-101 | Control Valve | 10 | PCS | 80 | 800\n";
+        List<ValidationIssue> issuesHeaderless = validator.validate(
+                new QuoteCandidate(new QuoteHeader("Q-PN-02", "2026-12-01", "USD"), List.of(suffixOnly)),
+                List.of(new ParsedPage(1, headerless)));
+        assertThat(issuesHeaderless).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(issuesHeaderless).extracting(ValidationIssue::field).contains("sku");
+    }
+
+    @Test
+    void crIssue09_twoTablesWithDifferentColumnOrdersOnSamePageEachUseOwnHeader() {
+        String twoTablesSamePage = """
+                Commercial Quotation Q-MULTITAB-01
+                Currency: USD
+                Item Code | Description | Qty | UOM | Unit Price | Amount
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                Section B
+                Item Code | Description | Price | UOM | Qty | Amount
+                PN-102 | Control Switch | 100.00 | PCS | 5 | 500.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, twoTablesSamePage));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_mt", "SUP-MT", pages);
+        assertThat(extracted.items()).hasSize(2);
+        assertThat(extracted.items().get(0).quantity()).isEqualByComparingTo("10");
+        assertThat(extracted.items().get(0).unitPrice()).isEqualByComparingTo("80.00");
+        assertThat(extracted.items().get(1).quantity()).isEqualByComparingTo("5");
+        assertThat(extracted.items().get(1).unitPrice()).isEqualByComparingTo("100.00");
+
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+    }
+
     private static QuoteLineItem validLine1(int lineNo) {
         return new QuoteLineItem(
                 lineNo, "SKU-1001", "不锈钢阀门 DN50",
