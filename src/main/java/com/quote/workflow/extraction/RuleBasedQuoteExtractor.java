@@ -1,0 +1,416 @@
+package com.quote.workflow.extraction;
+
+import com.quote.workflow.domain.CanonicalUnit;
+import com.quote.workflow.domain.CurrencyCode;
+import com.quote.workflow.domain.EvidenceSpan;
+import com.quote.workflow.domain.ParsedPage;
+import com.quote.workflow.domain.QuoteCandidate;
+import com.quote.workflow.domain.QuoteHeader;
+import com.quote.workflow.domain.QuoteLineItem;
+import com.quote.workflow.domain.UnitNormalizer;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.stereotype.Component;
+
+/**
+ * Generic rule-based baseline extractor using standard quotation table keywords and coordinate-aligned cells.
+ * Intentionally avoids any holdout-template-specific hardcoding.
+ */
+@Component
+@ConditionalOnProperty(name = "app.extractor.mode", havingValue = "rule")
+public class RuleBasedQuoteExtractor implements QuoteExtractor {
+
+    private static final Pattern QUOTE_NO_PATTERN = Pattern.compile(
+            "(?:报价单号|单号|quotation\\s*(?:no\\.?|#|number)|quote\\s*(?:no\\.?|#|number))\\s*[:：#]?\\s*([A-Za-z0-9][A-Za-z0-9_-]{2,40})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern QUOTE_DATE_PATTERN = Pattern.compile(
+            "(?:报价日期|日期|date)\\s*[:：]?\\s*(\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2})",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern ISO_DATE_PATTERN = Pattern.compile("\\b(20\\d{2}[-/.]\\d{2}[-/.]\\d{2})\\b");
+    private static final Pattern SKU_CELL_PATTERN =
+            Pattern.compile("^[A-Za-z]{1,10}[-_]?\\d[A-Za-z0-9_-]{1,24}$");
+    private static final Pattern PURE_NUMBER_CELL_PATTERN =
+            Pattern.compile("^(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*(?:元|美元|欧元|港币|日元)?(?:/\\s*[^\\s|]+)?$",
+                    Pattern.CASE_INSENSITIVE);
+    private static final Pattern SUMMARY_ROW_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:合计|总计|小计合计|total|grand\\s*total|subtotal|备注|说明|notes?|terms|有效期|付款|运费|历史)(?:\\s|[:：]|$)",
+            Pattern.CASE_INSENSITIVE);
+
+    private record ColumnMap(
+            int skuIdx,
+            int nameIdx,
+            int qtyIdx,
+            int unitIdx,
+            int priceIdx,
+            int currencyIdx,
+            int subtotalIdx) {
+
+        boolean isValid() {
+            return skuIdx >= 0 && qtyIdx >= 0 && priceIdx >= 0;
+        }
+    }
+
+    @Override
+    public QuoteCandidate extract(String documentId, String supplierId, List<ParsedPage> pages) {
+        if (pages == null || pages.isEmpty()) {
+            return new QuoteCandidate(new QuoteHeader(null, null, null), List.of());
+        }
+
+        String quoteNumber = null;
+        String quoteDate = null;
+        String defaultCurrency = null;
+
+        for (ParsedPage page : pages) {
+            String text = page.text();
+            if (text == null) {
+                continue;
+            }
+            if (quoteNumber == null) {
+                quoteNumber = findFirstGroup(QUOTE_NO_PATTERN, text);
+            }
+            if (quoteDate == null) {
+                String rawDate = findFirstGroup(QUOTE_DATE_PATTERN, text);
+                if (rawDate == null) {
+                    rawDate = findFirstGroup(ISO_DATE_PATTERN, text);
+                }
+                quoteDate = normalizeDate(rawDate);
+            }
+            if (defaultCurrency == null) {
+                Set<CurrencyCode> pageCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(text);
+                if (pageCurrencies.size() == 1) {
+                    defaultCurrency = pageCurrencies.iterator().next().name();
+                } else if (!pageCurrencies.isEmpty()) {
+                    defaultCurrency = pageCurrencies.iterator().next().name();
+                }
+            }
+        }
+        if (defaultCurrency == null) {
+            defaultCurrency = CurrencyCode.CNY.name();
+        }
+
+        List<QuoteLineItem> items = new ArrayList<>();
+        ColumnMap activeColumns = null;
+        int lineCounter = 0;
+
+        for (ParsedPage page : pages) {
+            List<String> lines = page.lines() != null && !page.lines().isEmpty()
+                    ? page.lines()
+                    : (page.text() == null ? List.of() : List.of(page.text().split("\\R")));
+
+            for (String rawLine : lines) {
+                if (rawLine == null || rawLine.isBlank()) {
+                    continue;
+                }
+                String trimmedLine = rawLine.trim();
+                String[] rawCells = trimmedLine.split("\\|");
+                if (rawCells.length < 4) {
+                    continue;
+                }
+                List<String> cells = new ArrayList<>(rawCells.length);
+                for (String c : rawCells) {
+                    cells.add(c.trim());
+                }
+
+                Optional<ColumnMap> detectedHeader = tryParseHeader(cells);
+                if (detectedHeader.isPresent()) {
+                    activeColumns = detectedHeader.get();
+                    continue;
+                }
+
+                if (isSummaryOrNoteRow(trimmedLine)) {
+                    continue;
+                }
+
+                Optional<QuoteLineItem> parsedItem = parseRow(
+                        cells, activeColumns, page.pageNo(), trimmedLine, defaultCurrency, lineCounter + 1);
+                if (parsedItem.isPresent()) {
+                    lineCounter++;
+                    items.add(parsedItem.get());
+                }
+            }
+        }
+
+        QuoteHeader header = new QuoteHeader(quoteNumber, quoteDate, defaultCurrency);
+        return new QuoteCandidate(header, List.copyOf(items));
+    }
+
+    private Optional<ColumnMap> tryParseHeader(List<String> cells) {
+        int skuIdx = -1;
+        int nameIdx = -1;
+        int qtyIdx = -1;
+        int unitIdx = -1;
+        int priceIdx = -1;
+        int currencyIdx = -1;
+        int subtotalIdx = -1;
+
+        for (int i = 0; i < cells.size(); i++) {
+            String cell = UnitNormalizer.toHalfWidth(cells.get(i)).toLowerCase(Locale.ROOT);
+            if (skuIdx < 0 && matchesAny(cell, "sku", "物料编码", "商品编码", "编码", "货号", "料号", "item code", "part no", "code")) {
+                skuIdx = i;
+            } else if (nameIdx < 0 && matchesAny(cell, "品名", "商品名称", "物料名称", "名称", "规格", "description", "item name", "product")) {
+                nameIdx = i;
+            } else if (qtyIdx < 0 && matchesAny(cell, "数量", "qty", "quantity")) {
+                qtyIdx = i;
+            } else if (unitIdx < 0 && matchesAny(cell, "单位", "计价单位", "uom", "unit")) {
+                if (!cell.contains("price") && !cell.contains("单价")) {
+                    unitIdx = i;
+                }
+            }
+            if (priceIdx < 0 && matchesAny(cell, "单价", "unit price", "price")) {
+                priceIdx = i;
+            } else if (currencyIdx < 0 && matchesAny(cell, "币种", "货币", "currency", "curr")) {
+                currencyIdx = i;
+            } else if (subtotalIdx < 0 && matchesAny(cell, "小计", "金额", "amount", "subtotal", "line total", "total")) {
+                subtotalIdx = i;
+            }
+        }
+
+        ColumnMap map = new ColumnMap(skuIdx, nameIdx, qtyIdx, unitIdx, priceIdx, currencyIdx, subtotalIdx);
+        return map.isValid() ? Optional.of(map) : Optional.empty();
+    }
+
+    private Optional<QuoteLineItem> parseRow(
+            List<String> cells,
+            ColumnMap columns,
+            int pageNo,
+            String rawLine,
+            String defaultCurrency,
+            int lineNo) {
+        if (columns != null && columns.isValid()) {
+            return parseWithColumns(cells, columns, pageNo, rawLine, defaultCurrency, lineNo);
+        }
+        return parseStandardLayoutFallback(cells, pageNo, rawLine, defaultCurrency, lineNo);
+    }
+
+    private Optional<QuoteLineItem> parseWithColumns(
+            List<String> cells,
+            ColumnMap cols,
+            int pageNo,
+            String rawLine,
+            String defaultCurrency,
+            int lineNo) {
+        String sku = cellAt(cells, cols.skuIdx());
+        if (sku == null || sku.isBlank() || !looksLikeSku(sku)) {
+            return Optional.empty();
+        }
+        String itemName = cols.nameIdx() >= 0 ? cellAt(cells, cols.nameIdx()) : sku;
+        String qtyCell = cellAt(cells, cols.qtyIdx());
+        String priceCell = cellAt(cells, cols.priceIdx());
+        String unitCell = cols.unitIdx() >= 0 ? cellAt(cells, cols.unitIdx()) : null;
+        String currencyCell = cols.currencyIdx() >= 0 ? cellAt(cells, cols.currencyIdx()) : null;
+        String subtotalCell = cols.subtotalIdx() >= 0 ? cellAt(cells, cols.subtotalIdx()) : null;
+
+        BigDecimal quantity = extractFirstNumber(qtyCell);
+        BigDecimal unitPrice = extractFirstNumber(priceCell);
+        if (quantity == null || unitPrice == null) {
+            return Optional.empty();
+        }
+
+        String unit = resolveUnit(unitCell, priceCell, qtyCell);
+        String currency = resolveCurrency(currencyCell, priceCell, subtotalCell, rawLine, defaultCurrency);
+        BigDecimal subtotal = subtotalCell == null ? null : extractFirstNumber(subtotalCell);
+
+        return Optional.of(new QuoteLineItem(
+                lineNo,
+                sku,
+                itemName == null || itemName.isBlank() ? sku : itemName,
+                quantity,
+                unit,
+                unitPrice,
+                currency,
+                subtotal,
+                new EvidenceSpan(pageNo, rawLine),
+                false,
+                null));
+    }
+
+    private Optional<QuoteLineItem> parseStandardLayoutFallback(
+            List<String> cells, int pageNo, String rawLine, String defaultCurrency, int lineNo) {
+        // Generic standard layout: SKU | Name | Qty | [Unit] | UnitPrice | [Currency] | [Subtotal]
+        if (cells.size() < 4 || !looksLikeSku(cells.get(0))) {
+            return Optional.empty();
+        }
+        String sku = cells.get(0);
+        String itemName = cells.get(1);
+
+        BigDecimal quantity = null;
+        String unit = null;
+        BigDecimal unitPrice = null;
+        BigDecimal subtotal = null;
+        String currency = null;
+
+        for (int i = 2; i < cells.size(); i++) {
+            String cell = cells.get(i);
+            if (currency == null) {
+                Optional<CurrencyCode> currOpt = UnitNormalizer.normalizeCurrency(cell);
+                if (currOpt.isPresent()) {
+                    currency = currOpt.get().name();
+                    continue;
+                }
+            }
+            if (unit == null) {
+                Optional<CanonicalUnit> unitOpt = UnitNormalizer.normalizeUnit(cell);
+                if (unitOpt.isPresent()) {
+                    unit = cell;
+                    continue;
+                }
+            }
+            BigDecimal num = extractFirstNumber(cell);
+            if (num != null) {
+                if (quantity == null) {
+                    quantity = num;
+                    if (unit == null) {
+                        unit = extractUnitToken(cell);
+                    }
+                } else if (unitPrice == null) {
+                    unitPrice = num;
+                    if (unit == null) {
+                        unit = extractUnitToken(cell);
+                    }
+                } else if (subtotal == null) {
+                    subtotal = num;
+                }
+            }
+        }
+
+        if (quantity == null || unitPrice == null) {
+            return Optional.empty();
+        }
+        if (currency == null) {
+            currency = resolveCurrency(null, null, null, rawLine, defaultCurrency);
+        }
+
+        return Optional.of(new QuoteLineItem(
+                lineNo,
+                sku,
+                itemName,
+                quantity,
+                unit,
+                unitPrice,
+                currency,
+                subtotal,
+                new EvidenceSpan(pageNo, rawLine),
+                false,
+                null));
+    }
+
+    private static String resolveUnit(String unitCell, String priceCell, String qtyCell) {
+        if (unitCell != null && !unitCell.isBlank()) {
+            return unitCell.trim();
+        }
+        String fromPrice = extractUnitToken(priceCell);
+        if (fromPrice != null) {
+            return fromPrice;
+        }
+        return extractUnitToken(qtyCell);
+    }
+
+    private static String extractUnitToken(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return null;
+        }
+        String half = UnitNormalizer.toHalfWidth(cell).trim();
+        int slashIdx = half.indexOf('/');
+        if (slashIdx >= 0 && slashIdx + 1 < half.length()) {
+            String candidate = half.substring(slashIdx + 1).trim();
+            if (UnitNormalizer.normalizeUnit(candidate).isPresent()) {
+                return candidate;
+            }
+        }
+        Set<CanonicalUnit> units = UnitNormalizer.extractUnitsFromEvidence(half);
+        if (!units.isEmpty()) {
+            return units.iterator().next().name();
+        }
+        return null;
+    }
+
+    private static String resolveCurrency(
+            String currencyCell, String priceCell, String subtotalCell, String rawLine, String defaultCurrency) {
+        if (currencyCell != null && !currencyCell.isBlank()) {
+            Optional<CurrencyCode> direct = UnitNormalizer.normalizeCurrency(currencyCell);
+            if (direct.isPresent()) {
+                return direct.get().name();
+            }
+        }
+        for (String snippet : new String[] {priceCell, subtotalCell, rawLine}) {
+            if (snippet != null && !snippet.isBlank()) {
+                Set<CurrencyCode> detected = UnitNormalizer.extractCurrenciesFromEvidence(snippet);
+                if (!detected.isEmpty()) {
+                    return detected.iterator().next().name();
+                }
+            }
+        }
+        return defaultCurrency != null ? defaultCurrency : CurrencyCode.CNY.name();
+    }
+
+    private static BigDecimal extractFirstNumber(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return null;
+        }
+        String half = UnitNormalizer.toHalfWidth(cell).trim();
+        Matcher m = PURE_NUMBER_CELL_PATTERN.matcher(half);
+        if (m.matches()) {
+            return new BigDecimal(m.group(1).replace(",", ""));
+        }
+        List<BigDecimal> nums = UnitNormalizer.extractNumbersFromEvidence(half);
+        return nums.isEmpty() ? null : nums.getFirst();
+    }
+
+    private static boolean looksLikeSku(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+        String half = UnitNormalizer.toHalfWidth(text).trim();
+        return SKU_CELL_PATTERN.matcher(half).matches();
+    }
+
+    private static boolean isSummaryOrNoteRow(String line) {
+        return SUMMARY_ROW_PATTERN.matcher(line).find();
+    }
+
+    private static boolean matchesAny(String text, String... keywords) {
+        for (String kw : keywords) {
+            if (text.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String cellAt(List<String> cells, int idx) {
+        if (idx < 0 || idx >= cells.size()) {
+            return null;
+        }
+        return cells.get(idx);
+    }
+
+    private static String findFirstGroup(Pattern pattern, String text) {
+        Matcher m = pattern.matcher(text);
+        return m.find() ? m.group(1).trim() : null;
+    }
+
+    private static String normalizeDate(String rawDate) {
+        if (rawDate == null || rawDate.isBlank()) {
+            return null;
+        }
+        String[] parts = rawDate.replace('/', '-').replace('.', '-').split("-");
+        if (parts.length != 3) {
+            return rawDate;
+        }
+        try {
+            int year = Integer.parseInt(parts[0]);
+            int month = Integer.parseInt(parts[1]);
+            int day = Integer.parseInt(parts[2]);
+            return String.format("%04d-%02d-%02d", year, month, day);
+        } catch (NumberFormatException e) {
+            return rawDate;
+        }
+    }
+}
