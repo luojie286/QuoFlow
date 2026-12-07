@@ -39,7 +39,7 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
             "(?:默认币种|结算币种|报价币种|默认币别|结算货币|币种|币别|货币|currency)\\s*[:：]\\s*([^\\r\\n|]+)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern NOTE_OR_FREIGHT_LINE_PATTERN = Pattern.compile(
-            "(?:备注|说明|运费|物流|快递|空运|历史|参考价|terms|notes?|remarks?|freight|shipping|delivery)",
+            "^(?:备注|说明|注|运费|物流|快递|空运|历史|参考价|terms|notes?|remarks?|freight|shipping|delivery)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ALPHANUMERIC_SKU_PATTERN =
             Pattern.compile("^[A-Za-z][A-Za-z0-9_.-]{1,31}$");
@@ -48,12 +48,14 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
     private static final Pattern STRICT_ISO_DATE_PATTERN =
             Pattern.compile("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}$");
     private static final Pattern PURE_NUMBER_CELL_PATTERN = Pattern.compile(
-            "^(?:(?<neg1>-)\\s*)?(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
-                    + "(?:(?<neg2>-)\\s*)?(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
+            "^(?:(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?\\(\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?<pnum>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*(?:元|美元|欧元|港币|日元)?\\s*\\)$"
+                    + "|^(?:(?<neg1>-)\\s*)?(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?:(?<neg2>-)\\s*)?(?<num>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
                     + "(?:元|美元|欧元|港币|日元)?(?:/\\s*[^\\s|]+)?$",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern SUMMARY_ROW_PATTERN = Pattern.compile(
-            "(?:^|\\s)(?:合计|总计|小计合计|total|grand\\s*total|subtotal|备注|说明|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|page\\s*\\d+)(?:\\s|[:：(（]|$)",
+            "^(?:合计|总计|小计合计|小计|total|grand\\s*total|subtotal|备注|说明|注|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|continued|page\\s*\\d+)(?:\\s|[:：/|(（]|$)",
             Pattern.CASE_INSENSITIVE);
 
     private record ColumnMap(
@@ -170,7 +172,7 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
                     continue;
                 }
 
-                if (isSummaryOrNoteRow(trimmedLine)) {
+                if (isSummaryOrNoteRow(trimmedLine, cells, activeColumns)) {
                     continue;
                 }
 
@@ -198,7 +200,10 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
 
         for (int i = 0; i < cells.size(); i++) {
             String cell = UnitNormalizer.toHalfWidth(cells.get(i)).toLowerCase(Locale.ROOT);
-            if (skuIdx < 0 && matchesAny(cell, "sku", "物料编码", "商品编码", "编码", "货号", "料号", "item code", "part no", "code")) {
+            if (skuIdx < 0 && matchesAny(cell,
+                    "sku", "物料编码", "商品编码", "编码", "货号", "料号", "型号",
+                    "item code", "item no", "item number", "part no", "part number", "part #",
+                    "product code", "model no", "code")) {
                 skuIdx = i;
             } else if (nameIdx < 0 && matchesAny(cell, "品名", "商品名称", "物料名称", "产品名称", "名称", "规格", "description", "item name", "product")) {
                 nameIdx = i;
@@ -243,6 +248,37 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
             String rawLine,
             String defaultCurrency,
             int lineNo) {
+        // When a structured table row has fewer cells than the header (blank cell omitted by PDF text extraction),
+        // NEVER shift subsequent columns (such as subtotal) into unit_price — emit incomplete item for V002 review.
+        if (cells.size() < cols.columnCount()) {
+            String possibleSku = cols.skuIdx() == 0
+                    ? cellAt(cells, 0)
+                    : (cols.skuIdx() == cols.columnCount() - 1 ? cellAt(cells, cells.size() - 1) : null);
+            if (!looksLikeSku(possibleSku)) {
+                return Optional.empty();
+            }
+            String itemName = cols.nameIdx() >= 0 && cols.nameIdx() < cells.size()
+                    ? cells.get(cols.nameIdx())
+                    : possibleSku;
+            BigDecimal qty = cols.qtyIdx() < cells.size() ? extractFirstNumber(cells.get(cols.qtyIdx())) : null;
+            String unit = cols.unitIdx() >= 0 && cols.unitIdx() < cells.size()
+                    && UnitNormalizer.normalizeUnit(cells.get(cols.unitIdx())).isPresent()
+                    ? cells.get(cols.unitIdx())
+                    : null;
+            return Optional.of(new QuoteLineItem(
+                    lineNo,
+                    possibleSku,
+                    itemName == null || itemName.isBlank() ? possibleSku : itemName,
+                    qty,
+                    unit,
+                    null,
+                    defaultCurrency,
+                    null,
+                    new EvidenceSpan(pageNo, rawLine),
+                    false,
+                    null));
+        }
+
         String sku = cellAt(cells, cols.skuIdx());
         String itemName = cols.nameIdx() >= 0 ? cellAt(cells, cols.nameIdx()) : sku;
         String qtyCell = cellAt(cells, cols.qtyIdx());
@@ -389,7 +425,12 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
 
     private static String resolveCurrency(
             String currencyCell, String priceCell, String subtotalCell, String defaultCurrency) {
+        CurrencyCode headerHint = CurrencyCode.fromIsoCode(defaultCurrency).orElse(null);
         if (currencyCell != null && !currencyCell.isBlank()) {
+            Set<CurrencyCode> cellCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(currencyCell, headerHint);
+            if (cellCurrencies.size() == 1) {
+                return cellCurrencies.iterator().next().name();
+            }
             Optional<CurrencyCode> direct = UnitNormalizer.normalizeCurrency(currencyCell);
             if (direct.isPresent()) {
                 return direct.get().name();
@@ -397,10 +438,10 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
         }
         Set<CurrencyCode> rowCurrencies = EnumSet.noneOf(CurrencyCode.class);
         if (priceCell != null && !priceCell.isBlank()) {
-            rowCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(priceCell));
+            rowCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(priceCell, headerHint));
         }
         if (subtotalCell != null && !subtotalCell.isBlank()) {
-            rowCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(subtotalCell));
+            rowCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(subtotalCell, headerHint));
         }
         if (rowCurrencies.size() == 1) {
             return rowCurrencies.iterator().next().name();
@@ -418,7 +459,11 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
         String half = UnitNormalizer.toHalfWidth(cell).trim();
         Matcher m = PURE_NUMBER_CELL_PATTERN.matcher(half);
         if (m.matches()) {
-            String digits = m.group(3).replace(",", "");
+            String parenDigits = m.group("pnum");
+            if (parenDigits != null) {
+                return new BigDecimal("-" + parenDigits.replace(",", ""));
+            }
+            String digits = m.group("num").replace(",", "");
             boolean negative = m.group("neg1") != null || m.group("neg2") != null;
             return new BigDecimal(negative ? "-" + digits : digits);
         }
@@ -447,7 +492,13 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
         return false;
     }
 
-    private static boolean isSummaryOrNoteRow(String line) {
+    private static boolean isSummaryOrNoteRow(String line, List<String> cells, ColumnMap cols) {
+        if (cols != null && cols.skuIdx() < cells.size()) {
+            String skuCell = cells.get(cols.skuIdx());
+            if (looksLikeSku(skuCell) && !SUMMARY_ROW_PATTERN.matcher(skuCell).find()) {
+                return false;
+            }
+        }
         return SUMMARY_ROW_PATTERN.matcher(line).find();
     }
 
