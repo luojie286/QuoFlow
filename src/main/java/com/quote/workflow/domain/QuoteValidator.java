@@ -3,12 +3,16 @@ package com.quote.workflow.domain;
 import com.quote.workflow.parsing.PdfQuoteParser;
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -27,6 +31,41 @@ public class QuoteValidator {
 
     private static final BigDecimal SUBTOTAL_TOLERANCE = new BigDecimal("0.01");
     private static final int MIN_OVERRIDE_REASON_LENGTH = 4;
+
+    private static final Pattern HEADER_CURRENCY_LABEL_PATTERN = Pattern.compile(
+            "(?:默认币种|结算币种|报价币种|默认币别|结算货币|币种|币别|货币|currency)\\s*[:：]\\s*([^\\r\\n|]+)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern NOTE_OR_FREIGHT_LINE_PATTERN = Pattern.compile(
+            "(?:备注|说明|运费|物流|快递|空运|历史|参考价|terms|notes?|remarks?|freight|shipping|delivery)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern SUMMARY_OR_NON_ITEM_ROW_PATTERN = Pattern.compile(
+            "(?:^|\\s)(?:合计|总计|小计合计|total|grand\\s*total|subtotal|备注|说明|notes?|remarks?|terms|有效期|付款|运费|物流|历史|续页|续表|page\\s*\\d+)(?:\\s|[:：(（]|$)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern ALPHANUMERIC_SKU_PATTERN =
+            Pattern.compile("^[A-Za-z][A-Za-z0-9_.-]{1,31}$");
+    private static final Pattern PURE_NUMERIC_SKU_PATTERN =
+            Pattern.compile("^\\d{3,20}(?:[-_]\\d+)*$");
+    private static final Pattern ISO_DATE_PATTERN =
+            Pattern.compile("^\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}$");
+    private static final Pattern PURE_NUMERIC_CELL_PATTERN = Pattern.compile(
+            "^(?:(?<neg1>-)\\s*)?(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*"
+                    + "(?:(?<neg2>-)\\s*)?(\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
+                    + "(?:元|美元|欧元|港币|日元)?(?:\\s*/\\s*[^\\s|]+|\\s+per\\s+[A-Za-z]+)?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern PRICE_WITH_DENOMINATOR_PATTERN = Pattern.compile(
+            "(?:(?<![\\dA-Za-z])(?<neg>-)(?:\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?)?"
+                    + "(?<num>(?<!\\d)\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)\\s*"
+                    + "(?:元|美元|欧元|港币|日元)?\\s*(?:/\\s*[^\\s|,;，；]+|per\\s+[A-Za-z]+)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern LABELED_QTY_PATTERN = Pattern.compile(
+            "(?:数量|qty|quantity)\\s*[:：]?\\s*(?<neg>-)?(?<num>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern LABELED_PRICE_PATTERN = Pattern.compile(
+            "(?:单价|unit\\s*price|price)\\s*[:：]?\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*(?<neg>-)?(?<num>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern LABELED_SUBTOTAL_PATTERN = Pattern.compile(
+            "(?:小计|金额|subtotal|amount)\\s*[:：]?\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)?\\s*(?<neg>-)?(?<num>\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)",
+            Pattern.CASE_INSENSITIVE);
 
     public static ValidationIssue noTextLayerIssue(int nonWhitespaceChars) {
         return ValidationIssue.error(
@@ -76,7 +115,10 @@ public class QuoteValidator {
             return List.copyOf(issues);
         }
 
+        DocumentTableContext docContext = analyzePages(pages);
+
         Set<Integer> seenLineNos = new HashSet<>();
+        Map<Integer, List<String>> coveredQuotesByPage = new HashMap<>();
         for (QuoteLineItem item : candidate.items()) {
             if (item == null) {
                 issues.add(ValidationIssue.error(
@@ -88,7 +130,27 @@ public class QuoteValidator {
                         "null"));
                 continue;
             }
-            validateLineItem(item, seenLineNos, normalizedPageTexts, issues);
+            validateLineItem(item, seenLineNos, normalizedPageTexts, docContext, coveredQuotesByPage, issues);
+        }
+
+        // Whole-document table completeness check: catch silently dropped rows from structured quotation tables
+        if (!docContext.expectedTableRows().isEmpty()) {
+            for (ExpectedTableRow expectedRow : docContext.expectedTableRows()) {
+                List<String> pageQuotes = coveredQuotesByPage.getOrDefault(expectedRow.pageNo(), List.of());
+                boolean covered = pageQuotes.stream().anyMatch(q ->
+                        !q.isEmpty() && (expectedRow.normalizedLine().contains(q)
+                                || q.contains(expectedRow.normalizedLine())));
+                if (!covered) {
+                    issues.add(ValidationIssue.error(
+                            RULE_V003_EVIDENCE_NOT_FOUND,
+                            null,
+                            "items",
+                            "第 " + expectedRow.pageNo() + " 页表格存在未被抽取的报价明细行（SKU="
+                                    + expectedRow.skuCell() + "），无法确认抽取完整性",
+                            expectedRow.rawLine(),
+                            "MISSING_ROW"));
+                }
+            }
         }
 
         return List.copyOf(issues);
@@ -98,6 +160,8 @@ public class QuoteValidator {
             QuoteLineItem item,
             Set<Integer> seenLineNos,
             Map<Integer, String> normalizedPageTexts,
+            DocumentTableContext docContext,
+            Map<Integer, List<String>> coveredQuotesByPage,
             List<ValidationIssue> issues) {
         int lineNo = item.lineNo();
 
@@ -120,7 +184,8 @@ public class QuoteValidator {
                     String.valueOf(lineNo)));
         }
 
-        if (item.sku() == null || item.sku().isBlank()) {
+        boolean skuNonBlank = item.sku() != null && !item.sku().isBlank();
+        if (!skuNonBlank) {
             issues.add(ValidationIssue.error(
                     RULE_V002_REQUIRED_FIELD_OR_TYPE,
                     lineNo,
@@ -209,7 +274,7 @@ public class QuoteValidator {
                     item.evidence() == null ? "null" : String.valueOf(item.evidence().quote())));
         }
 
-        // Layer 2: Evidence existence (V003) & consistency (V004-V007)
+        // Layer 2: Evidence existence (V003) & field-level consistency (SKU + V004-V007)
         boolean evidenceFoundOnPage = false;
         if (hasEvidenceQuote) {
             int pageNo = item.evidence().pageNo();
@@ -234,10 +299,11 @@ public class QuoteValidator {
                         quote));
             } else {
                 evidenceFoundOnPage = true;
+                coveredQuotesByPage.computeIfAbsent(pageNo, k -> new ArrayList<>()).add(normalizedQuote);
             }
         }
 
-        // Unit dictionary validation & V006 evidence unit consistency
+        // Unit dictionary validation
         Optional<CanonicalUnit> itemCanonicalUnit = unitNonBlank
                 ? UnitNormalizer.normalizeUnit(item.unit())
                 : Optional.empty();
@@ -251,79 +317,561 @@ public class QuoteValidator {
                     item.unit()));
         }
 
+        ParsedEvidenceRow evidenceRow = null;
+        List<BigDecimal> quoteNumbers = List.of();
+        boolean priceMatchedEvidence = false;
+        boolean qtyMatchedEvidence = false;
+
         if (evidenceFoundOnPage) {
             String quote = item.evidence().quote();
-            List<BigDecimal> quoteNumbers = UnitNormalizer.extractNumbersFromEvidence(quote);
+            TableColumns pageCols = docContext.columnsByPage().get(item.evidence().pageNo());
+            evidenceRow = parseEvidenceRow(quote, pageCols);
+            quoteNumbers = UnitNormalizer.extractNumbersFromEvidence(quote);
 
-            if (unitPriceValid && !containsNumericMatch(quoteNumbers, item.unitPrice())) {
+            // SKU ownership check against evidence row
+            if (skuNonBlank && !skuMatchesEvidence(item.sku(), quote, evidenceRow)) {
                 issues.add(ValidationIssue.error(
-                        RULE_V004_EVIDENCE_PRICE_MISMATCH,
+                        RULE_V003_EVIDENCE_NOT_FOUND,
                         lineNo,
-                        "unit_price",
-                        "抽取单价 " + item.unitPrice().toPlainString() + " 未在原文证据片段的数值集合中找到",
-                        formatNumbers(quoteNumbers),
-                        item.unitPrice().toPlainString()));
+                        "sku",
+                        "候选商品编号 '" + item.sku() + "' 与原文证据所在行的 SKU 不一致",
+                        evidenceRow.expectedSku() != null ? evidenceRow.expectedSku() : "evidence row SKU",
+                        item.sku()));
             }
 
-            if (quantityValid && !containsNumericMatch(quoteNumbers, item.quantity())) {
-                issues.add(ValidationIssue.error(
-                        RULE_V005_EVIDENCE_QTY_MISMATCH,
-                        lineNo,
-                        "quantity",
-                        "抽取数量 " + item.quantity().toPlainString() + " 未在原文证据片段的数值集合中找到",
-                        formatNumbers(quoteNumbers),
-                        item.quantity().toPlainString()));
+            // V004: Unit price check (bag + column/role-aligned check prevents qty/price swap & sign loss)
+            if (unitPriceValid) {
+                boolean matchesBag = containsNumericMatch(quoteNumbers, item.unitPrice());
+                boolean matchesColumn = evidenceRow.expectedPrice() == null
+                        || evidenceRow.expectedPrice().compareTo(item.unitPrice()) == 0;
+                if (!matchesBag || !matchesColumn) {
+                    String expectedDesc = evidenceRow.expectedPrice() != null
+                            ? evidenceRow.expectedPrice().toPlainString()
+                            : formatNumbers(quoteNumbers);
+                    issues.add(ValidationIssue.error(
+                            RULE_V004_EVIDENCE_PRICE_MISMATCH,
+                            lineNo,
+                            "unit_price",
+                            "抽取单价 " + item.unitPrice().toPlainString() + " 与原文证据单价列不一致（期望 " + expectedDesc + "）",
+                            expectedDesc,
+                            item.unitPrice().toPlainString()));
+                } else {
+                    priceMatchedEvidence = true;
+                }
             }
 
+            // V005: Quantity check (bag + column/role-aligned check prevents qty/price swap)
+            if (quantityValid) {
+                boolean matchesBag = containsNumericMatch(quoteNumbers, item.quantity());
+                boolean matchesColumn = evidenceRow.expectedQty() == null
+                        || evidenceRow.expectedQty().compareTo(item.quantity()) == 0;
+                if (!matchesBag || !matchesColumn) {
+                    String expectedDesc = evidenceRow.expectedQty() != null
+                            ? evidenceRow.expectedQty().toPlainString()
+                            : formatNumbers(quoteNumbers);
+                    issues.add(ValidationIssue.error(
+                            RULE_V005_EVIDENCE_QTY_MISMATCH,
+                            lineNo,
+                            "quantity",
+                            "抽取数量 " + item.quantity().toPlainString() + " 与原文证据数量列不一致（期望 " + expectedDesc + "）",
+                            expectedDesc,
+                            item.quantity().toPlainString()));
+                } else {
+                    qtyMatchedEvidence = true;
+                }
+            }
+
+            // V006: Billing unit consistency (from authoritative unit column / price denominator, not item name)
             if (itemCanonicalUnit.isPresent()) {
-                Set<CanonicalUnit> quoteUnits = UnitNormalizer.extractUnitsFromEvidence(quote);
-                if (quoteUnits.isEmpty() || !quoteUnits.contains(itemCanonicalUnit.get())) {
+                Set<CanonicalUnit> quoteUnits = evidenceRow.billingUnits();
+                if (quoteUnits.isEmpty() || quoteUnits.size() > 1 || !quoteUnits.contains(itemCanonicalUnit.get())) {
                     issues.add(ValidationIssue.error(
                             RULE_V006_EVIDENCE_UNIT_MISMATCH,
                             lineNo,
                             "unit",
                             "抽取单位 '" + item.unit() + "'(" + itemCanonicalUnit.get()
-                                    + ") 与原文证据识别出的单位 " + quoteUnits + " 冲突",
+                                    + ") 与原文证据识别出的计价单位 " + quoteUnits + " 冲突",
                             quoteUnits.isEmpty() ? "NONE" : quoteUnits.toString(),
                             itemCanonicalUnit.get().name()));
                 }
             }
 
+            // V007: Currency consistency (line evidence first, fallback to explicit document header settlement currency)
             if (itemCurrencyOpt.isPresent()) {
-                Set<CurrencyCode> quoteCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(quote);
-                if (!quoteCurrencies.isEmpty() && !quoteCurrencies.contains(itemCurrencyOpt.get())) {
+                Set<CurrencyCode> quoteCurrencies = evidenceRow.lineCurrencies();
+                if (!quoteCurrencies.isEmpty()) {
+                    if (!quoteCurrencies.contains(itemCurrencyOpt.get())) {
+                        issues.add(ValidationIssue.error(
+                                RULE_V007_EVIDENCE_CURRENCY_MISMATCH,
+                                lineNo,
+                                "currency",
+                                "抽取币种 '" + itemCurrencyOpt.get() + "' 与原文证据识别出的币种 " + quoteCurrencies + " 冲突",
+                                quoteCurrencies.toString(),
+                                itemCurrencyOpt.get().name()));
+                    }
+                } else if (docContext.headerCurrency() != null
+                        && docContext.headerCurrency() != itemCurrencyOpt.get()) {
                     issues.add(ValidationIssue.error(
                             RULE_V007_EVIDENCE_CURRENCY_MISMATCH,
                             lineNo,
                             "currency",
-                            "抽取币种 '" + itemCurrencyOpt.get() + "' 与原文证据识别出的币种 " + quoteCurrencies + " 冲突",
-                            quoteCurrencies.toString(),
+                            "抽取币种 '" + itemCurrencyOpt.get() + "' 与报价单头声明的结算币种 "
+                                    + docContext.headerCurrency() + " 冲突",
+                            docContext.headerCurrency().name(),
                             itemCurrencyOpt.get().name()));
                 }
             }
         }
 
-        // Layer 3: BigDecimal arithmetic subtotal validation (V008)
-        if (quantityValid && unitPriceValid && item.lineSubtotal() != null && subtotalNonNegative) {
-            BigDecimal computed = item.quantity().multiply(item.unitPrice());
-            BigDecimal diff = computed.subtract(item.lineSubtotal()).abs();
-            if (diff.compareTo(SUBTOTAL_TOLERANCE) > 0) {
-                boolean validOverride = item.overrideSubtotalMismatch()
-                        && item.overrideReason() != null
-                        && item.overrideReason().trim().length() >= MIN_OVERRIDE_REASON_LENGTH;
-                if (!validOverride) {
+        // Layer 3: BigDecimal subtotal evidence & arithmetic validation (V008)
+        BigDecimal evidenceSubtotal = evidenceRow == null ? null : evidenceRow.expectedSubtotal();
+        if (item.lineSubtotal() != null && subtotalNonNegative) {
+            boolean subtotalMatchesEvidence = true;
+            if (evidenceFoundOnPage) {
+                if (evidenceSubtotal != null) {
+                    subtotalMatchesEvidence = item.lineSubtotal().compareTo(evidenceSubtotal) == 0;
+                } else {
+                    subtotalMatchesEvidence = containsNumericMatch(quoteNumbers, item.lineSubtotal());
+                }
+            }
+            if (!subtotalMatchesEvidence) {
+                String expectedDesc = evidenceSubtotal != null
+                        ? evidenceSubtotal.toPlainString()
+                        : formatNumbers(quoteNumbers);
+                issues.add(ValidationIssue.error(
+                        RULE_V008_SUBTOTAL_MISMATCH,
+                        lineNo,
+                        "line_subtotal",
+                        "候选小计 " + item.lineSubtotal().toPlainString()
+                                + " 与原文印刷小计 " + expectedDesc + " 不一致（禁止擅自重算覆盖原单小计）",
+                        expectedDesc,
+                        item.lineSubtotal().toPlainString()));
+            } else if (quantityValid && unitPriceValid) {
+                BigDecimal computed = item.quantity().multiply(item.unitPrice());
+                BigDecimal diff = computed.subtract(item.lineSubtotal()).abs();
+                if (diff.compareTo(SUBTOTAL_TOLERANCE) > 0) {
+                    boolean validOverride = item.overrideSubtotalMismatch()
+                            && item.overrideReason() != null
+                            && item.overrideReason().trim().length() >= MIN_OVERRIDE_REASON_LENGTH;
+                    if (!validOverride) {
+                        issues.add(ValidationIssue.error(
+                                RULE_V008_SUBTOTAL_MISMATCH,
+                                lineNo,
+                                "line_subtotal",
+                                "行小计校验失败：" + item.quantity().toPlainString() + " * "
+                                        + item.unitPrice().toPlainString() + " = " + computed.toPlainString()
+                                        + "，但原单小计为 " + item.lineSubtotal().toPlainString(),
+                                computed.toPlainString(),
+                                item.lineSubtotal().toPlainString()));
+                    }
+                }
+            }
+        } else if (item.lineSubtotal() == null && evidenceFoundOnPage && evidenceSubtotal != null) {
+            // Omitting lineSubtotal cannot bypass a negative or arithmetically wrong printed subtotal!
+            if (evidenceSubtotal.compareTo(BigDecimal.ZERO) < 0) {
+                issues.add(ValidationIssue.error(
+                        RULE_V002_REQUIRED_FIELD_OR_TYPE,
+                        lineNo,
+                        "line_subtotal",
+                        "原文小计为负数(" + evidenceSubtotal.toPlainString() + ")，不可漏填绕过校验",
+                        ">= 0",
+                        evidenceSubtotal.toPlainString()));
+            } else if (quantityValid && unitPriceValid && qtyMatchedEvidence && priceMatchedEvidence) {
+                BigDecimal computed = item.quantity().multiply(item.unitPrice());
+                BigDecimal diff = computed.subtract(evidenceSubtotal).abs();
+                if (diff.compareTo(SUBTOTAL_TOLERANCE) > 0) {
                     issues.add(ValidationIssue.error(
                             RULE_V008_SUBTOTAL_MISMATCH,
                             lineNo,
                             "line_subtotal",
-                            "行小计校验失败：" + item.quantity().toPlainString() + " * "
+                            "原文存在算错小计（" + item.quantity().toPlainString() + " * "
                                     + item.unitPrice().toPlainString() + " = " + computed.toPlainString()
-                                    + "，但原单小计为 " + item.lineSubtotal().toPlainString(),
-                            computed.toPlainString(),
-                            item.lineSubtotal().toPlainString()));
+                                    + "，但原单小计为 " + evidenceSubtotal.toPlainString()
+                                    + "），不可通过漏填小计绕过，须保留原单小计并走人工覆盖流程",
+                            evidenceSubtotal.toPlainString(),
+                            "null"));
                 }
             }
         }
+    }
+
+    private DocumentTableContext analyzePages(List<ParsedPage> pages) {
+        Map<Integer, TableColumns> columnsByPage = new HashMap<>();
+        List<ExpectedTableRow> expectedRows = new ArrayList<>();
+        Set<CurrencyCode> explicitHeaderCurrencies = EnumSet.noneOf(CurrencyCode.class);
+
+        if (pages == null || pages.isEmpty()) {
+            return new DocumentTableContext(columnsByPage, null, expectedRows);
+        }
+
+        TableColumns activeColumns = null;
+        for (ParsedPage page : pages) {
+            if (page == null) {
+                continue;
+            }
+            List<String> lines = page.lines() != null && !page.lines().isEmpty()
+                    ? page.lines()
+                    : (page.text() == null ? List.of() : List.of(page.text().split("\\R")));
+
+            if (activeColumns != null) {
+                columnsByPage.put(page.pageNo(), activeColumns);
+            }
+
+            for (String rawLine : lines) {
+                if (rawLine == null || rawLine.isBlank()) {
+                    continue;
+                }
+                String trimmed = rawLine.trim();
+
+                if (!NOTE_OR_FREIGHT_LINE_PATTERN.matcher(trimmed).find()) {
+                    Matcher m = HEADER_CURRENCY_LABEL_PATTERN.matcher(trimmed);
+                    while (m.find()) {
+                        explicitHeaderCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(m.group(1)));
+                    }
+                }
+
+                String[] rawCells = trimmed.split("\\|");
+                if (rawCells.length < 4) {
+                    continue;
+                }
+                List<String> cells = new ArrayList<>(rawCells.length);
+                for (String c : rawCells) {
+                    cells.add(c.trim());
+                }
+
+                Optional<TableColumns> headerOpt = tryParseTableHeader(cells);
+                if (headerOpt.isPresent()) {
+                    activeColumns = headerOpt.get();
+                    columnsByPage.put(page.pageNo(), activeColumns);
+                    // Also check table header cells like "单价(USD)" or "Amount (CNY)"
+                    for (String cell : cells) {
+                        if (cell.contains("(") || cell.contains("（")) {
+                            explicitHeaderCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(cell));
+                        }
+                    }
+                    continue;
+                }
+
+                if (activeColumns != null && isTableDataRow(trimmed, cells, activeColumns)) {
+                    String skuCell = cells.get(activeColumns.skuIdx());
+                    expectedRows.add(new ExpectedTableRow(
+                            page.pageNo(),
+                            trimmed,
+                            UnitNormalizer.normalizeForEvidenceMatch(trimmed),
+                            skuCell));
+                }
+            }
+        }
+
+        CurrencyCode headerCurrency = explicitHeaderCurrencies.size() == 1
+                ? explicitHeaderCurrencies.iterator().next()
+                : null;
+        return new DocumentTableContext(columnsByPage, headerCurrency, expectedRows);
+    }
+
+    private static boolean isTableDataRow(String trimmedLine, List<String> cells, TableColumns cols) {
+        if (SUMMARY_OR_NON_ITEM_ROW_PATTERN.matcher(trimmedLine).find()) {
+            return false;
+        }
+        if (cells.size() != cols.columnCount()) {
+            return false;
+        }
+        String skuCell = cells.get(cols.skuIdx());
+        BigDecimal qty = extractSingleSignedNumber(cells.get(cols.qtyIdx()));
+        BigDecimal price = extractSingleSignedNumber(cells.get(cols.priceIdx()));
+        if (looksLikeSkuToken(skuCell)) {
+            return qty != null || price != null;
+        }
+        return !skuCell.isBlank() && qty != null && price != null;
+    }
+
+    private ParsedEvidenceRow parseEvidenceRow(String quote, TableColumns pageCols) {
+        String half = UnitNormalizer.toHalfWidth(quote);
+        String[] rawCells = half.split("\\|");
+        List<String> cells = new ArrayList<>(rawCells.length);
+        for (String c : rawCells) {
+            cells.add(c.trim());
+        }
+
+        // Case A: Exact table-header column alignment
+        if (pageCols != null && cells.size() == pageCols.columnCount()) {
+            String skuCell = cells.get(pageCols.skuIdx());
+            String qtyCell = cells.get(pageCols.qtyIdx());
+            String priceCell = cells.get(pageCols.priceIdx());
+            String unitCell = pageCols.unitIdx() >= 0 ? cells.get(pageCols.unitIdx()) : null;
+            String currencyCell = pageCols.currencyIdx() >= 0 ? cells.get(pageCols.currencyIdx()) : null;
+            String subtotalCell = pageCols.subtotalIdx() >= 0 ? cells.get(pageCols.subtotalIdx()) : null;
+
+            BigDecimal expectedQty = extractSingleSignedNumber(qtyCell);
+            BigDecimal expectedPrice = extractSingleSignedNumber(priceCell);
+            BigDecimal expectedSubtotal = subtotalCell == null ? null : extractSingleSignedNumber(subtotalCell);
+
+            EnumSet<CanonicalUnit> billingUnits = EnumSet.noneOf(CanonicalUnit.class);
+            if (unitCell != null && !unitCell.isBlank()) {
+                UnitNormalizer.normalizeUnit(unitCell).ifPresent(billingUnits::add);
+            }
+            billingUnits.addAll(UnitNormalizer.extractPriceDenominatorUnits(priceCell));
+            if (billingUnits.isEmpty() && qtyCell != null) {
+                billingUnits.addAll(UnitNormalizer.extractUnitsFromEvidence(qtyCell));
+            }
+
+            EnumSet<CurrencyCode> lineCurrencies = EnumSet.noneOf(CurrencyCode.class);
+            if (currencyCell != null && !currencyCell.isBlank()) {
+                UnitNormalizer.normalizeCurrency(currencyCell).ifPresent(lineCurrencies::add);
+            }
+            if (priceCell != null) {
+                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(priceCell));
+            }
+            if (subtotalCell != null) {
+                lineCurrencies.addAll(UnitNormalizer.extractCurrenciesFromEvidence(subtotalCell));
+            }
+
+            return new ParsedEvidenceRow(
+                    skuCell,
+                    expectedQty,
+                    expectedPrice,
+                    expectedSubtotal,
+                    billingUnits,
+                    lineCurrencies,
+                    true);
+        }
+
+        // Case B: Headerless / free-text evidence row
+        String expectedSku = null;
+        if (cells.size() >= 2) {
+            boolean firstIsSku = looksLikeSkuToken(cells.getFirst());
+            boolean lastIsSku = looksLikeSkuToken(cells.getLast());
+            if (firstIsSku && !lastIsSku) {
+                expectedSku = cells.getFirst();
+            } else if (!firstIsSku && lastIsSku) {
+                expectedSku = cells.getLast();
+            }
+        }
+
+        BigDecimal expectedQty = matchLabeledNumber(LABELED_QTY_PATTERN, half);
+        BigDecimal expectedPrice = matchLabeledNumber(LABELED_PRICE_PATTERN, half);
+        BigDecimal expectedSubtotal = matchLabeledNumber(LABELED_SUBTOTAL_PATTERN, half);
+
+        // Price with explicit unit denominator (e.g. 80.00元/箱, 1,250.00元/台) is unambiguously unit price
+        if (expectedPrice == null) {
+            Matcher denomMatcher = PRICE_WITH_DENOMINATOR_PATTERN.matcher(UnitNormalizer.stripAlphanumericCodes(half));
+            if (denomMatcher.find()) {
+                String digits = denomMatcher.group("num").replace(",", "");
+                boolean neg = denomMatcher.group("neg") != null;
+                expectedPrice = new BigDecimal(neg ? "-" + digits : digits);
+            }
+        }
+
+        if (cells.size() >= 4) {
+            List<NumericCell> numericCells = new ArrayList<>();
+            int unitCellIndex = -1;
+            int priceDenomCellIndex = -1;
+            for (int i = 0; i < cells.size(); i++) {
+                String cell = cells.get(i);
+                if (i == 0 && looksLikeSkuToken(cell)) {
+                    continue;
+                }
+                if (i == cells.size() - 1 && looksLikeSkuToken(cell) && expectedSku != null) {
+                    continue;
+                }
+                if (unitCellIndex < 0 && UnitNormalizer.normalizeUnit(cell).isPresent()) {
+                    unitCellIndex = i;
+                    continue;
+                }
+                BigDecimal pureNum = extractPureNumericCell(cell);
+                if (pureNum != null) {
+                    boolean hasDenom = !UnitNormalizer.extractPriceDenominatorUnits(cell).isEmpty();
+                    numericCells.add(new NumericCell(i, pureNum, hasDenom));
+                    if (hasDenom && priceDenomCellIndex < 0) {
+                        priceDenomCellIndex = i;
+                    }
+                }
+            }
+
+            if (unitCellIndex >= 0) {
+                NumericCell beforeUnit = null;
+                List<NumericCell> afterUnit = new ArrayList<>();
+                for (NumericCell nc : numericCells) {
+                    if (nc.index() < unitCellIndex) {
+                        beforeUnit = nc;
+                    } else if (nc.index() > unitCellIndex) {
+                        afterUnit.add(nc);
+                    }
+                }
+                if (expectedQty == null && beforeUnit != null) {
+                    expectedQty = beforeUnit.value();
+                }
+                if (expectedPrice == null && !afterUnit.isEmpty()) {
+                    expectedPrice = afterUnit.get(0).value();
+                }
+                if (expectedSubtotal == null && afterUnit.size() >= 2) {
+                    expectedSubtotal = afterUnit.get(1).value();
+                }
+            } else if (priceDenomCellIndex >= 0) {
+                for (NumericCell nc : numericCells) {
+                    if (nc.index() < priceDenomCellIndex && expectedQty == null) {
+                        expectedQty = nc.value();
+                    } else if (nc.index() == priceDenomCellIndex && expectedPrice == null) {
+                        expectedPrice = nc.value();
+                    } else if (nc.index() > priceDenomCellIndex && expectedSubtotal == null) {
+                        expectedSubtotal = nc.value();
+                    }
+                }
+            } else if (numericCells.size() >= 2) {
+                if (expectedQty == null) {
+                    expectedQty = numericCells.get(0).value();
+                }
+                if (expectedPrice == null) {
+                    expectedPrice = numericCells.get(1).value();
+                }
+                if (expectedSubtotal == null && numericCells.size() >= 3) {
+                    expectedSubtotal = numericCells.get(2).value();
+                }
+            }
+        }
+
+        Set<CanonicalUnit> billingUnits = UnitNormalizer.extractUnitsFromEvidence(quote);
+        Set<CurrencyCode> lineCurrencies = UnitNormalizer.extractCurrenciesFromEvidence(quote);
+        return new ParsedEvidenceRow(
+                expectedSku,
+                expectedQty,
+                expectedPrice,
+                expectedSubtotal,
+                billingUnits,
+                lineCurrencies,
+                false);
+    }
+
+    private static boolean skuMatchesEvidence(String candidateSku, String quote, ParsedEvidenceRow row) {
+        String normCandidate = normalizeSkuToken(candidateSku);
+        if (normCandidate.isEmpty()) {
+            return false;
+        }
+        if (row.exactHeaderMatched() && row.expectedSku() != null && !row.expectedSku().isBlank()) {
+            return normCandidate.equals(normalizeSkuToken(row.expectedSku()));
+        }
+        if (row.expectedSku() != null && !row.expectedSku().isBlank()) {
+            if (normCandidate.equals(normalizeSkuToken(row.expectedSku()))) {
+                return true;
+            }
+            // If evidence clearly has a distinct SKU cell, do not allow binding to another SKU
+            return false;
+        }
+        String halfQuote = UnitNormalizer.toHalfWidth(quote);
+        Pattern bounded = Pattern.compile(
+                "(?<![A-Za-z0-9])" + Pattern.quote(normCandidate) + "(?![A-Za-z0-9])",
+                Pattern.CASE_INSENSITIVE);
+        return bounded.matcher(halfQuote).find();
+    }
+
+    private static Optional<TableColumns> tryParseTableHeader(List<String> cells) {
+        int skuIdx = -1;
+        int nameIdx = -1;
+        int qtyIdx = -1;
+        int unitIdx = -1;
+        int priceIdx = -1;
+        int currencyIdx = -1;
+        int subtotalIdx = -1;
+
+        for (int i = 0; i < cells.size(); i++) {
+            String cell = UnitNormalizer.toHalfWidth(cells.get(i)).toLowerCase(Locale.ROOT);
+            if (skuIdx < 0 && matchesAny(cell, "sku", "物料编码", "商品编码", "编码", "货号", "料号", "item code", "part no", "code")) {
+                skuIdx = i;
+            } else if (nameIdx < 0 && matchesAny(cell, "品名", "商品名称", "物料名称", "产品名称", "名称", "规格", "description", "item name", "product")) {
+                nameIdx = i;
+            } else if (qtyIdx < 0 && matchesAny(cell, "数量", "qty", "quantity")) {
+                qtyIdx = i;
+            } else if (unitIdx < 0 && matchesAny(cell, "单位", "计价单位", "uom", "unit")) {
+                if (!cell.contains("price") && !cell.contains("单价")) {
+                    unitIdx = i;
+                }
+            }
+            if (priceIdx < 0 && matchesAny(cell, "单价", "unit price", "price")) {
+                priceIdx = i;
+            } else if (currencyIdx < 0 && matchesAny(cell, "币种", "币别", "货币", "currency", "curr")) {
+                currencyIdx = i;
+            } else if (subtotalIdx < 0 && matchesAny(cell, "小计", "金额", "amount", "subtotal", "line total", "total")) {
+                subtotalIdx = i;
+            }
+        }
+
+        TableColumns cols = new TableColumns(
+                cells.size(), skuIdx, nameIdx, qtyIdx, unitIdx, priceIdx, currencyIdx, subtotalIdx);
+        return cols.isValid() ? Optional.of(cols) : Optional.empty();
+    }
+
+    private static boolean looksLikeSkuToken(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String half = UnitNormalizer.toHalfWidth(raw).trim();
+        if (ISO_DATE_PATTERN.matcher(half).matches()) {
+            return false;
+        }
+        if (PURE_NUMERIC_SKU_PATTERN.matcher(half).matches()) {
+            return true;
+        }
+        if (ALPHANUMERIC_SKU_PATTERN.matcher(half).matches()) {
+            // Must contain at least one digit so plain words like "Description" or "PCS" are excluded
+            for (int i = 0; i < half.length(); i++) {
+                if (Character.isDigit(half.charAt(i))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String normalizeSkuToken(String sku) {
+        if (sku == null) {
+            return "";
+        }
+        return UnitNormalizer.toHalfWidth(sku).trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static BigDecimal extractSingleSignedNumber(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return null;
+        }
+        BigDecimal pure = extractPureNumericCell(cell);
+        if (pure != null) {
+            return pure;
+        }
+        List<BigDecimal> nums = UnitNormalizer.extractNumbersFromEvidence(cell);
+        return nums.isEmpty() ? null : nums.getFirst();
+    }
+
+    private static BigDecimal extractPureNumericCell(String cell) {
+        if (cell == null || cell.isBlank()) {
+            return null;
+        }
+        String half = UnitNormalizer.toHalfWidth(cell).trim();
+        Matcher m = PURE_NUMERIC_CELL_PATTERN.matcher(half);
+        if (!m.matches()) {
+            return null;
+        }
+        String digits = m.group(3).replace(",", "");
+        boolean negative = m.group("neg1") != null || m.group("neg2") != null;
+        return new BigDecimal(negative ? "-" + digits : digits);
+    }
+
+    private static BigDecimal matchLabeledNumber(Pattern pattern, String text) {
+        Matcher m = pattern.matcher(text);
+        if (!m.find()) {
+            return null;
+        }
+        String digits = m.group("num").replace(",", "");
+        boolean negative = m.group("neg") != null;
+        return new BigDecimal(negative ? "-" + digits : digits);
+    }
+
+    private static boolean matchesAny(String text, String... keywords) {
+        for (String kw : keywords) {
+            if (text.contains(kw)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean containsNumericMatch(List<BigDecimal> numbers, BigDecimal target) {
@@ -345,4 +893,37 @@ public class QuoteValidator {
         }
         return strings.toString();
     }
+
+    private record TableColumns(
+            int columnCount,
+            int skuIdx,
+            int nameIdx,
+            int qtyIdx,
+            int unitIdx,
+            int priceIdx,
+            int currencyIdx,
+            int subtotalIdx) {
+
+        boolean isValid() {
+            return skuIdx >= 0 && qtyIdx >= 0 && priceIdx >= 0;
+        }
+    }
+
+    private record ExpectedTableRow(int pageNo, String rawLine, String normalizedLine, String skuCell) {}
+
+    private record DocumentTableContext(
+            Map<Integer, TableColumns> columnsByPage,
+            CurrencyCode headerCurrency,
+            List<ExpectedTableRow> expectedTableRows) {}
+
+    private record ParsedEvidenceRow(
+            String expectedSku,
+            BigDecimal expectedQty,
+            BigDecimal expectedPrice,
+            BigDecimal expectedSubtotal,
+            Set<CanonicalUnit> billingUnits,
+            Set<CurrencyCode> lineCurrencies,
+            boolean exactHeaderMatched) {}
+
+    private record NumericCell(int index, BigDecimal value, boolean hasPriceDenominator) {}
 }

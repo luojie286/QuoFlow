@@ -26,12 +26,15 @@ public final class UnitNormalizer {
             Pattern.compile(
                     "(?<![A-Za-z0-9])(?!USD\\d|CNY\\d|RMB\\d|EUR\\d|HKD\\d|JPY\\d)[A-Za-z]{1,8}\\d+[A-Za-z0-9-]*(?![A-Za-z0-9.])",
                     Pattern.CASE_INSENSITIVE);
-    private static final Pattern NUMBER_PATTERN =
-            Pattern.compile("(?<!\\d)\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?");
+    private static final Pattern NUMBER_PATTERN = Pattern.compile(
+            "(?:(?<![\\dA-Za-z])(?<neg>-)(?:\\s*(?:[¥￥$€]|US\\$|HK\\$|RMB|CNY|USD|EUR|HKD|JPY)\\s*)?)?"
+                    + "(?<num>(?<!\\d)\\d{1,3}(?:,\\d{3})+(?:\\.\\d+)?|\\d+(?:\\.\\d+)?)",
+            Pattern.CASE_INSENSITIVE);
 
     private static final Pattern SLASH_UNIT_PATTERN;
     private static final Pattern PER_ENGLISH_UNIT_PATTERN;
     private static final Pattern AFTER_NUMBER_UNIT_PATTERN;
+    private static final Pattern PURE_NUMBER_UNIT_CELL_PATTERN;
     private static final Pattern LABELED_UNIT_PATTERN;
 
     private static final Pattern HK_DOLLAR = Pattern.compile("HK\\$", Pattern.CASE_INSENSITIVE);
@@ -56,8 +59,9 @@ public final class UnitNormalizer {
         String chineseGroup = chineseUnits.stream().map(Pattern::quote).collect(Collectors.joining("|"));
         String englishGroup = englishUnits.stream().map(Pattern::quote).collect(Collectors.joining("|"));
 
-        // Chinese unit cannot be followed by compound-noun modifier characters like "式/型/体/盖/门/壳/内/外" (e.g. 箱式外壳)
-        String unitChoice = "(?:(?<zh>" + chineseGroup + ")(?![式型体盖门壳内外])|(?<en>" + englishGroup + ")(?![A-Za-z]))";
+        // Chinese unit cannot be followed by compound-noun or packaging-spec modifier characters
+        // (e.g. 箱式外壳, 12件装, 10片入)
+        String unitChoice = "(?:(?<zh>" + chineseGroup + ")(?![式型体盖门壳内外装入])|(?<en>" + englishGroup + ")(?![A-Za-z]))";
 
         SLASH_UNIT_PATTERN = Pattern.compile("/\\s*" + unitChoice, Pattern.CASE_INSENSITIVE);
         PER_ENGLISH_UNIT_PATTERN = Pattern.compile(
@@ -65,6 +69,9 @@ public final class UnitNormalizer {
                 Pattern.CASE_INSENSITIVE);
         AFTER_NUMBER_UNIT_PATTERN = Pattern.compile(
                 "(?<![A-Za-z0-9])(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?\\s*" + unitChoice,
+                Pattern.CASE_INSENSITIVE);
+        PURE_NUMBER_UNIT_CELL_PATTERN = Pattern.compile(
+                "^\\s*(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?\\s*" + unitChoice + "\\s*$",
                 Pattern.CASE_INSENSITIVE);
         LABELED_UNIT_PATTERN = Pattern.compile(
                 "(?:计价单位|单位|(?<![A-Za-z])uom|(?<![A-Za-z])unit)\\s*[:：]\\s*" + unitChoice,
@@ -84,6 +91,8 @@ public final class UnitNormalizer {
                 sb.append(' ');
             } else if (c == '\uFFE5') {
                 sb.append('¥');
+            } else if (c == '\u2212') {
+                sb.append('-');
             } else if (c >= '\uFF01' && c <= '\uFF5E') {
                 sb.append((char) (c - 0xFEE0));
             } else {
@@ -134,38 +143,63 @@ public final class UnitNormalizer {
         List<BigDecimal> numbers = new ArrayList<>();
         Matcher matcher = NUMBER_PATTERN.matcher(cleaned);
         while (matcher.find()) {
-            String token = matcher.group().replace(",", "");
-            numbers.add(new BigDecimal(token));
+            String digits = matcher.group("num").replace(",", "");
+            boolean negative = matcher.group("neg") != null;
+            numbers.add(new BigDecimal(negative ? "-" + digits : digits));
         }
         return numbers;
     }
 
-    public static Set<CanonicalUnit> extractUnitsFromEvidence(String quote) {
+    public static Set<CanonicalUnit> extractPriceDenominatorUnits(String text) {
         EnumSet<CanonicalUnit> found = EnumSet.noneOf(CanonicalUnit.class);
-        if (quote == null || quote.isBlank()) {
+        if (text == null || text.isBlank()) {
             return found;
+        }
+        String half = toHalfWidth(text);
+        collectMatchedUnits(SLASH_UNIT_PATTERN.matcher(half), found);
+        collectMatchedUnits(PER_ENGLISH_UNIT_PATTERN.matcher(half), found);
+        return found;
+    }
+
+    public static Set<CanonicalUnit> extractUnitsFromEvidence(String quote) {
+        EnumSet<CanonicalUnit> authoritative = EnumSet.noneOf(CanonicalUnit.class);
+        if (quote == null || quote.isBlank()) {
+            return authoritative;
         }
         String half = toHalfWidth(quote);
 
-        // 1. Standalone table cells delimited by '|' (or whole quote if single token)
+        // Tier 1 (authoritative billing-unit sources):
+        // 1a. Standalone table cells delimited by '|' (e.g. "| 箱 |", "| 台 |", "| PCS |")
         String[] cells = half.split("\\|");
         for (String cell : cells) {
             String trimmed = cell.trim();
-            normalizeUnit(trimmed).ifPresent(found::add);
+            normalizeUnit(trimmed).ifPresent(authoritative::add);
         }
 
-        // 2. Unit immediately after '/' (e.g. 80.00元/箱, 80/box, 80 / PCS) or "per <unit>"
-        collectMatchedUnits(SLASH_UNIT_PATTERN.matcher(half), found);
-        collectMatchedUnits(PER_ENGLISH_UNIT_PATTERN.matcher(half), found);
+        // 1b. Unit immediately after '/' (e.g. 80.00元/箱, 80/box, 80 / PCS) or "per <unit>"
+        collectMatchedUnits(SLASH_UNIT_PATTERN.matcher(half), authoritative);
+        collectMatchedUnits(PER_ENGLISH_UNIT_PATTERN.matcher(half), authoritative);
 
-        // 3. Unit immediately after a number (on code-stripped text to prevent DN50/M8 interference)
-        String codeStripped = stripAlphanumericCodes(half);
-        collectMatchedUnits(AFTER_NUMBER_UNIT_PATTERN.matcher(codeStripped), found);
+        // 1c. Unit after explicit label like "单位: 箱" or "UOM: PCS"
+        collectMatchedUnits(LABELED_UNIT_PATTERN.matcher(half), authoritative);
 
-        // 4. Unit after explicit label like "单位: 箱" or "UOM: PCS"
-        collectMatchedUnits(LABELED_UNIT_PATTERN.matcher(half), found);
+        if (!authoritative.isEmpty()) {
+            return authoritative;
+        }
 
-        return found;
+        // Tier 2 (fallback when no dedicated unit column / denominator / label exists):
+        // Extract unit glued to quantity (e.g. "10千克", "50米"), avoiding product-name packaging specs like "12件装"
+        EnumSet<CanonicalUnit> fallback = EnumSet.noneOf(CanonicalUnit.class);
+        if (cells.length > 1) {
+            for (String cell : cells) {
+                String trimmed = cell.trim();
+                collectMatchedUnits(PURE_NUMBER_UNIT_CELL_PATTERN.matcher(trimmed), fallback);
+            }
+        } else {
+            String codeStripped = stripAlphanumericCodes(half);
+            collectMatchedUnits(AFTER_NUMBER_UNIT_PATTERN.matcher(codeStripped), fallback);
+        }
+        return fallback;
     }
 
     public static Set<CurrencyCode> extractCurrenciesFromEvidence(String quote) {
