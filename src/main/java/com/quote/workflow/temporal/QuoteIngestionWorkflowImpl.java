@@ -172,13 +172,17 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
         if (command.action() == ReviewAction.SUBMIT_CORRECTIONS && command.candidate() == null) {
             throw new ReviewValidationException("candidate is required for SUBMIT_CORRECTIONS");
         }
-        if (this.status != JobStatus.NEEDS_REVIEW || this.finished) {
+        if (this.finished || this.status.isTerminal()) {
             throw new InvalidJobStateException(
                     "Job is not in NEEDS_REVIEW state, current status: " + this.status);
         }
         if (this.processingReview) {
             throw new VersionConflictException(
                     "Another review request is currently being processed for review_version " + this.reviewVersion);
+        }
+        if (this.status != JobStatus.NEEDS_REVIEW) {
+            throw new InvalidJobStateException(
+                    "Job is not in NEEDS_REVIEW state, current status: " + this.status);
         }
         if (command.expectedReviewVersion() != this.reviewVersion) {
             throw new VersionConflictException(
@@ -259,6 +263,9 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
             return new ReviewUpdateResult(
                     jobId, JobStatus.INGESTED, this.reviewVersion, true, this.batchId, List.of());
         } finally {
+            if (!this.finished) {
+                this.status = JobStatus.NEEDS_REVIEW;
+            }
             this.processingReview = false;
         }
     }

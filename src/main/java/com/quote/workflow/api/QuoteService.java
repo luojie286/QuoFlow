@@ -27,6 +27,7 @@ import io.temporal.client.WorkflowNotFoundException;
 import io.temporal.client.WorkflowOptions;
 import io.temporal.client.WorkflowServiceException;
 import io.temporal.client.WorkflowUpdateException;
+import io.temporal.failure.ActivityFailure;
 import io.temporal.failure.ApplicationFailure;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -328,6 +329,15 @@ public class QuoteService {
                         || WorkflowDtos.ReviewValidationException.class.getName().equals(type)) {
                     return new ApiException(HttpStatus.UNPROCESSABLE_ENTITY, "VALIDATION_ERROR", msg);
                 }
+            }
+            if (curr instanceof ActivityFailure af) {
+                String msg = af.getCause() != null && af.getCause().getMessage() != null
+                        ? af.getCause().getMessage()
+                        : af.getMessage();
+                return new ApiException(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        "REVIEW_PROCESSING_FAILED",
+                        msg != null ? msg : "Review activity failed after retries");
             }
             curr = curr.getCause();
         }

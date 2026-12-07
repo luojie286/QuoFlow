@@ -212,6 +212,11 @@ public class SqliteQuoteRepository implements QuoteRepository {
         return txRunner.inWriteTransaction(conn -> {
             int nextVersion = expectedReviewVersion + 1;
             String now = Instant.now().toString();
+
+            Optional<JobRecord> currentJobOpt = findJobByIdInternal(conn, jobId);
+            boolean jobTerminal = currentJobOpt.map(j -> j.status().isTerminal()).orElse(false);
+            int currentVersion = currentJobOpt.map(JobRecord::reviewVersion).orElse(0);
+
             boolean exists;
             try (PreparedStatement ps = conn.prepareStatement("""
                     SELECT 1 FROM review_records
@@ -248,37 +253,44 @@ public class SqliteQuoteRepository implements QuoteRepository {
                 }
             }
 
-            if (afterCandidate != null) {
-                try (PreparedStatement ps = conn.prepareStatement("""
-                        UPDATE jobs
-                        SET review_version = CASE WHEN review_version < ? THEN ? ELSE review_version END,
-                            candidate_json = ?,
-                            issues_json = ?,
-                            updated_at = ?
-                        WHERE id = ?
-                        """)) {
-                    ps.setInt(1, nextVersion);
-                    ps.setInt(2, nextVersion);
-                    ps.setString(3, toJson(afterCandidate));
-                    ps.setString(4, toJson(issuesAfter == null ? List.of() : issuesAfter));
-                    ps.setString(5, now);
-                    ps.setString(6, jobId);
-                    ps.executeUpdate();
-                }
-            } else {
-                try (PreparedStatement ps = conn.prepareStatement("""
-                        UPDATE jobs
-                        SET review_version = CASE WHEN review_version < ? THEN ? ELSE review_version END,
-                            issues_json = ?,
-                            updated_at = ?
-                        WHERE id = ?
-                        """)) {
-                    ps.setInt(1, nextVersion);
-                    ps.setInt(2, nextVersion);
-                    ps.setString(3, toJson(issuesAfter == null ? List.of() : issuesAfter));
-                    ps.setString(4, now);
-                    ps.setString(5, jobId);
-                    ps.executeUpdate();
+            // Never overwrite latest job snapshot when replaying an older review or after job reached a terminal state
+            if (!jobTerminal && currentVersion < nextVersion) {
+                if (afterCandidate != null) {
+                    try (PreparedStatement ps = conn.prepareStatement("""
+                            UPDATE jobs
+                            SET review_version = ?,
+                                candidate_json = ?,
+                                issues_json = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                              AND review_version < ?
+                              AND status NOT IN ('INGESTED', 'REJECTED', 'EXPIRED')
+                            """)) {
+                        ps.setInt(1, nextVersion);
+                        ps.setString(2, toJson(afterCandidate));
+                        ps.setString(3, toJson(issuesAfter == null ? List.of() : issuesAfter));
+                        ps.setString(4, now);
+                        ps.setString(5, jobId);
+                        ps.setInt(6, nextVersion);
+                        ps.executeUpdate();
+                    }
+                } else {
+                    try (PreparedStatement ps = conn.prepareStatement("""
+                            UPDATE jobs
+                            SET review_version = ?,
+                                issues_json = ?,
+                                updated_at = ?
+                            WHERE id = ?
+                              AND review_version < ?
+                              AND status NOT IN ('INGESTED', 'REJECTED', 'EXPIRED')
+                            """)) {
+                        ps.setInt(1, nextVersion);
+                        ps.setString(2, toJson(issuesAfter == null ? List.of() : issuesAfter));
+                        ps.setString(3, now);
+                        ps.setString(4, jobId);
+                        ps.setInt(5, nextVersion);
+                        ps.executeUpdate();
+                    }
                 }
             }
 
