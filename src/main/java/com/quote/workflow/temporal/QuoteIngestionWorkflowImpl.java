@@ -18,6 +18,7 @@ import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewCommand;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewUpdateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewValidationException;
+import com.quote.workflow.temporal.WorkflowDtos.SyncReviewStateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import com.quote.workflow.temporal.WorkflowDtos.VersionConflictException;
@@ -27,6 +28,7 @@ import com.quote.workflow.temporal.WorkflowDtos.WorkflowStateSnapshot;
 import io.temporal.activity.ActivityOptions;
 import io.temporal.common.RetryOptions;
 import io.temporal.failure.ActivityFailure;
+import io.temporal.failure.ApplicationFailure;
 import io.temporal.workflow.Workflow;
 import java.time.Duration;
 import java.util.List;
@@ -47,6 +49,7 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
     private WorkflowInput input;
     private JobStatus status = JobStatus.PENDING;
     private int reviewVersion = 0;
+    private Integer uncertainReviewVersion = null;
     private String parsedArtifactPath;
     private QuoteCandidate currentCandidate;
     private List<ValidationIssue> issues = List.of();
@@ -94,6 +97,10 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
                 "MarkTerminalStatus", ActivityOptions.newBuilder()
                         .setStartToCloseTimeout(Duration.ofSeconds(15))
                         .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(5).build())
+                        .build(),
+                "SyncReviewState", ActivityOptions.newBuilder()
+                        .setStartToCloseTimeout(Duration.ofSeconds(15))
+                        .setRetryOptions(RetryOptions.newBuilder().setMaximumAttempts(3).build())
                         .build());
 
         this.activities = Workflow.newActivityStub(QuoteActivities.class, defaultOptions, perMethodOptions);
@@ -184,7 +191,10 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
             throw new InvalidJobStateException(
                     "Job is not in NEEDS_REVIEW state, current status: " + this.status);
         }
-        if (command.expectedReviewVersion() != this.reviewVersion) {
+        boolean matchesCurrent = command.expectedReviewVersion() == this.reviewVersion;
+        boolean matchesUncertain = this.uncertainReviewVersion != null
+                && command.expectedReviewVersion() == this.uncertainReviewVersion;
+        if (!matchesCurrent && !matchesUncertain) {
             throw new VersionConflictException(
                     "Expected review_version " + command.expectedReviewVersion()
                             + " does not match current version " + this.reviewVersion);
@@ -196,10 +206,37 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
         this.processingReview = true;
         try {
             String jobId = this.input.jobId();
+
+            // Reconcile persisted review_version from SQLite if a prior recordReview exhausted retries with unknown commit state
+            if (this.uncertainReviewVersion != null) {
+                SyncReviewStateResult persisted = activities.syncReviewState(jobId);
+                this.reviewVersion = persisted.reviewVersion();
+                if (persisted.candidate() != null) {
+                    this.currentCandidate = persisted.candidate();
+                }
+                if (persisted.issues() != null) {
+                    this.issues = List.copyOf(persisted.issues());
+                }
+                this.uncertainReviewVersion = null;
+
+                if (persisted.status() != null && persisted.status().isTerminal()) {
+                    this.status = persisted.status();
+                    this.finished = true;
+                    throw ApplicationFailure.newNonRetryableFailure(
+                            "Job is already in terminal state: " + persisted.status(), "INVALID_JOB_STATE");
+                }
+                if (command.expectedReviewVersion() != this.reviewVersion) {
+                    throw ApplicationFailure.newNonRetryableFailure(
+                            "Expected review_version " + command.expectedReviewVersion()
+                                    + " does not match current version " + this.reviewVersion,
+                            "VERSION_CONFLICT");
+                }
+            }
+
             QuoteCandidate beforeSnapshot = this.currentCandidate;
 
             if (command.action() == ReviewAction.REJECT) {
-                RecordReviewResult rec = activities.recordReview(new RecordReviewInput(
+                RecordReviewResult rec = recordReviewWithSyncTracking(new RecordReviewInput(
                         jobId,
                         command.expectedReviewVersion(),
                         command.requestId(),
@@ -231,7 +268,7 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
                     ? List.of()
                     : List.copyOf(validation.issues());
 
-            RecordReviewResult rec = activities.recordReview(new RecordReviewInput(
+            RecordReviewResult rec = recordReviewWithSyncTracking(new RecordReviewInput(
                     jobId,
                     command.expectedReviewVersion(),
                     command.requestId(),
@@ -267,6 +304,18 @@ public class QuoteIngestionWorkflowImpl implements QuoteIngestionWorkflow {
                 this.status = JobStatus.NEEDS_REVIEW;
             }
             this.processingReview = false;
+        }
+    }
+
+    private RecordReviewResult recordReviewWithSyncTracking(RecordReviewInput input) {
+        try {
+            RecordReviewResult rec = activities.recordReview(input);
+            this.uncertainReviewVersion = null;
+            return rec;
+        } catch (ActivityFailure failure) {
+            // SQLite may have committed expectedReviewVersion + 1 before the activity failed to return
+            this.uncertainReviewVersion = input.expectedReviewVersion() + 1;
+            throw failure;
         }
     }
 

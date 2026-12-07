@@ -97,6 +97,12 @@ public final class WorkflowDtos {
 
     public record RecordReviewResult(int nextReviewVersion) {}
 
+    public record SyncReviewStateResult(
+            int reviewVersion,
+            JobStatus status,
+            QuoteCandidate candidate,
+            List<ValidationIssue> issues) {}
+
     public record IngestQuoteInput(
             String jobId,
             String documentId,

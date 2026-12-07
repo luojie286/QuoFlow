@@ -180,14 +180,8 @@ public class QuoteService {
                 .orElseThrow(() -> new ApiException(
                         HttpStatus.NOT_FOUND, "JOB_NOT_FOUND", "Job not found: " + jobId));
 
-        if (job.status().isTerminal()) {
-            throw new ApiException(
-                    HttpStatus.CONFLICT,
-                    "INVALID_JOB_STATE",
-                    "Job is already in terminal state: " + job.status(),
-                    Map.of("current_status", job.status().name()));
-        }
-
+        // Always route to Temporal Workflow as the execution-state source of truth so concurrent in-flight reviews
+        // (even after SQLite commit before ingestQuote returns) deterministically receive 409 VERSION_CONFLICT.
         QuoteIngestionWorkflow workflow = workflowClientProvider.getObject().newWorkflowStub(
                 QuoteIngestionWorkflow.class, job.workflowId());
         ReviewCommand command = new ReviewCommand(

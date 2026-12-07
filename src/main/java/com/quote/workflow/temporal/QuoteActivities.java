@@ -9,6 +9,7 @@ import com.quote.workflow.temporal.WorkflowDtos.ParsePdfInput;
 import com.quote.workflow.temporal.WorkflowDtos.ParsePdfResult;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewInput;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
+import com.quote.workflow.temporal.WorkflowDtos.SyncReviewStateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import io.temporal.activity.ActivityInterface;
@@ -34,4 +35,7 @@ public interface QuoteActivities {
 
     @ActivityMethod
     void markTerminalStatus(MarkTerminalStatusInput input);
+
+    @ActivityMethod
+    SyncReviewStateResult syncReviewState(String jobId);
 }

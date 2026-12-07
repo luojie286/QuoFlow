@@ -20,6 +20,7 @@ import com.quote.workflow.temporal.WorkflowDtos.ParsePdfInput;
 import com.quote.workflow.temporal.WorkflowDtos.ParsePdfResult;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewInput;
 import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
+import com.quote.workflow.temporal.WorkflowDtos.SyncReviewStateResult;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
 import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import io.temporal.activity.Activity;
@@ -183,6 +184,14 @@ public class QuoteActivitiesImpl implements QuoteActivities {
     public void markTerminalStatus(MarkTerminalStatusInput input) {
         logActivity("markTerminalStatus", input.jobId(), null, input.status().name());
         quoteRepository.updateJobStatus(input.jobId(), input.status(), input.reason());
+    }
+
+    @Override
+    public SyncReviewStateResult syncReviewState(String jobId) {
+        logActivity("syncReviewState", jobId, null, "SYNC");
+        QuoteRepository.JobRecord job = quoteRepository.findJobById(jobId)
+                .orElseThrow(() -> new IllegalStateException("Job not found in SQLite during sync: " + jobId));
+        return new SyncReviewStateResult(job.reviewVersion(), job.status(), job.candidate(), job.issues());
     }
 
     private static void logActivity(String activityName, String jobId, String documentId, String status) {

@@ -126,10 +126,21 @@ public class SqliteQuoteRepository implements QuoteRepository {
     public void updateJobStatus(String jobId, JobStatus status, String failureReason) {
         txRunner.inWriteTransaction(conn -> {
             String now = Instant.now().toString();
-            try (PreparedStatement ps = conn.prepareStatement("""
-                    UPDATE jobs SET status = ?, failure_reason = ?, updated_at = ?
-                    WHERE id = ?
-                    """)) {
+            String sql;
+            if (status == JobStatus.PARSING) {
+                // Only advance PENDING/PARSING jobs; never regress jobs already past PARSING or terminal
+                sql = """
+                        UPDATE jobs SET status = ?, failure_reason = ?, updated_at = ?
+                        WHERE id = ? AND status IN ('PENDING', 'PARSING')
+                        """;
+            } else {
+                // Never overwrite an already terminal job (INGESTED / REJECTED / EXPIRED)
+                sql = """
+                        UPDATE jobs SET status = ?, failure_reason = ?, updated_at = ?
+                        WHERE id = ? AND status NOT IN ('INGESTED', 'REJECTED', 'EXPIRED')
+                        """;
+            }
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
                 ps.setString(1, status.name());
                 setNullableString(ps, 2, failureReason);
                 ps.setString(3, now);
@@ -151,15 +162,16 @@ public class SqliteQuoteRepository implements QuoteRepository {
         txRunner.inWriteTransaction(conn -> {
             String now = Instant.now().toString();
             try (PreparedStatement ps = conn.prepareStatement(
-                    "UPDATE documents SET page_count = ? WHERE id = ?")) {
+                    "UPDATE documents SET page_count = ? WHERE id = ? AND page_count IS NULL")) {
                 ps.setInt(1, pageCount);
                 ps.setString(2, documentId);
                 ps.executeUpdate();
             }
+            // Late/timed-out parsePdf retries must NEVER regress jobs that already moved past PARSING or terminated
             try (PreparedStatement ps = conn.prepareStatement("""
                     UPDATE jobs
                     SET parsed_artifact_path = ?, status = ?, failure_reason = ?, issues_json = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status IN ('PENDING', 'PARSING')
                     """)) {
                 setNullableString(ps, 1, parsedArtifactPath);
                 ps.setString(2, status.name());
@@ -181,10 +193,13 @@ public class SqliteQuoteRepository implements QuoteRepository {
             String failureReason) {
         txRunner.inWriteTransaction(conn -> {
             String now = Instant.now().toString();
+            // Initial automated validation must NEVER overwrite terminal jobs or jobs that already received human reviews
             try (PreparedStatement ps = conn.prepareStatement("""
                     UPDATE jobs
                     SET status = ?, candidate_json = ?, issues_json = ?, failure_reason = ?, updated_at = ?
                     WHERE id = ?
+                      AND review_version = 0
+                      AND status NOT IN ('INGESTED', 'REJECTED', 'EXPIRED')
                     """)) {
                 ps.setString(1, status.name());
                 setNullableString(ps, 2, candidate == null ? null : toJson(candidate));
