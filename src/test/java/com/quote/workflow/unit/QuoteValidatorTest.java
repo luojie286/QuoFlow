@@ -9,6 +9,7 @@ import com.quote.workflow.domain.QuoteHeader;
 import com.quote.workflow.domain.QuoteLineItem;
 import com.quote.workflow.domain.QuoteValidator;
 import com.quote.workflow.domain.ValidationIssue;
+import com.quote.workflow.extraction.RuleBasedQuoteExtractor;
 import java.math.BigDecimal;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -209,6 +210,213 @@ class QuoteValidatorTest {
         assertThat(validator.validate(new QuoteCandidate(SAMPLE_HEADER, List.of(overrideCannotBypassUnit)), SAMPLE_PAGES))
                 .extracting(ValidationIssue::ruleId)
                 .containsExactly(QuoteValidator.RULE_V006_EVIDENCE_UNIT_MISMATCH);
+    }
+
+    @Test
+    void issue01_rejectsSwappedQuantityAndUnitPriceBothWithAndWithoutTableHeader() {
+        // Without header
+        QuoteLineItem swappedHeaderless = new QuoteLineItem(
+                1, "SKU-1001", "不锈钢阀门 DN50",
+                new BigDecimal("80"), "箱", new BigDecimal("10"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1001 | 不锈钢阀门 DN50 | 10 | 箱 | 80.00元/箱 | 800.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(SAMPLE_HEADER, List.of(swappedHeaderless)), SAMPLE_PAGES))
+                .extracting(ValidationIssue::ruleId)
+                .containsExactlyInAnyOrder(
+                        QuoteValidator.RULE_V004_EVIDENCE_PRICE_MISMATCH,
+                        QuoteValidator.RULE_V005_EVIDENCE_QTY_MISMATCH);
+
+        // With explicit table header and plain numeric price (no "/箱" suffix)
+        String tablePage = """
+                供应商报价单 Q-SWAP-01 币种：CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                SKU-1001 | 不锈钢阀门 DN50 | 10 | 箱 | 80.00 | 800.00
+                """;
+        QuoteLineItem swappedWithHeader = new QuoteLineItem(
+                1, "SKU-1001", "不锈钢阀门 DN50",
+                new BigDecimal("80"), "箱", new BigDecimal("10.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1001 | 不锈钢阀门 DN50 | 10 | 箱 | 80.00 | 800.00"),
+                false, null);
+        assertThat(validator.validate(
+                new QuoteCandidate(SAMPLE_HEADER, List.of(swappedWithHeader)),
+                List.of(new ParsedPage(1, tablePage))))
+                .extracting(ValidationIssue::ruleId)
+                .containsExactlyInAnyOrder(
+                        QuoteValidator.RULE_V004_EVIDENCE_PRICE_MISMATCH,
+                        QuoteValidator.RULE_V005_EVIDENCE_QTY_MISMATCH);
+    }
+
+    @Test
+    void issue02_preservesNegativeAmountsAndBlocksNegativePriceOrSubtotal() {
+        String negativePage = """
+                供应商报价单 Q-NEG-01 币种：CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                SKU-1001 | 不锈钢阀门 | 10 | 箱 | -80.00 | -800.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, negativePage));
+
+        // RuleBasedQuoteExtractor must keep negative signs -> QuoteValidator blocks via V002
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_neg", "SUP-NEG", pages);
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().unitPrice()).isEqualByComparingTo("-80.00");
+        assertThat(extracted.items().getFirst().lineSubtotal()).isEqualByComparingTo("-800.00");
+
+        List<ValidationIssue> extractedIssues = validator.validate(extracted, pages);
+        assertThat(extractedIssues).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
+
+        // Even if a candidate flips negative amounts to positive, evidence validation must still block it
+        QuoteLineItem flippedPositive = new QuoteLineItem(
+                1, "SKU-1001", "不锈钢阀门",
+                new BigDecimal("10"), "箱", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1001 | 不锈钢阀门 | 10 | 箱 | -80.00 | -800.00"),
+                false, null);
+        List<ValidationIssue> flippedIssues = validator.validate(
+                new QuoteCandidate(SAMPLE_HEADER, List.of(flippedPositive)), pages);
+        assertThat(flippedIssues).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V004_EVIDENCE_PRICE_MISMATCH, QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
+    }
+
+    @Test
+    void issue03_rejectsCandidateBoundToDifferentSkuRow() {
+        String skuPage = """
+                供应商报价单 Q-SKU-01 币种：CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                PN-101 | 工业电磁阀 | 10 | 箱 | 80.00 | 800.00
+                """;
+        QuoteLineItem wrongSku = new QuoteLineItem(
+                1, "PN-222", "工业电磁阀",
+                new BigDecimal("10"), "箱", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "PN-101 | 工业电磁阀 | 10 | 箱 | 80.00 | 800.00"),
+                false, null);
+
+        List<ValidationIssue> issues = validator.validate(
+                new QuoteCandidate(SAMPLE_HEADER, List.of(wrongSku)),
+                List.of(new ParsedPage(1, skuPage)));
+        assertThat(issues).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(issues).extracting(ValidationIssue::field).contains("sku");
+    }
+
+    @Test
+    void issue04_keepsPureNumericSkuAndInterceptsDroppedTableRows() {
+        String twoRowPage = """
+                供应商报价单 Q-NUMSKU-01 币种：CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                PN-101 | 工业电磁阀 | 10 | 箱 | 80.00 | 800.00
+                850021 | 耐高温密封圈 | 20 | 个 | 15.00 | 300.00
+                """;
+        List<ParsedPage> pages = List.of(new ParsedPage(1, twoRowPage));
+
+        // RuleBasedQuoteExtractor must keep pure-numeric SKU "850021"
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_numsku", "SUP-1", pages);
+        assertThat(extracted.items()).hasSize(2);
+        assertThat(extracted.items()).extracting(QuoteLineItem::sku).containsExactly("PN-101", "850021");
+        assertThat(validator.validate(extracted, pages)).isEmpty();
+
+        // If any extractor drops the "850021" row, QuoteValidator must intercept the incomplete quote
+        QuoteCandidate partialDropped = new QuoteCandidate(extracted.header(), List.of(extracted.items().getFirst()));
+        List<ValidationIssue> issues = validator.validate(partialDropped, pages);
+        assertThat(issues).extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V003_EVIDENCE_NOT_FOUND);
+        assertThat(issues).extracting(ValidationIssue::field).contains("items");
+    }
+
+    @Test
+    void issue05_freightNoteCurrencyDoesNotOverrideHeaderCurrencyAndUnresolvedCurrencyIsBlocked() {
+        String usdWithFreightNote = """
+                Commercial Quotation Q-USD-01
+                Currency: USD
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                备注：国内运费按人民币结算，另收运费 150 元。
+                """;
+        List<ParsedPage> usdPages = List.of(new ParsedPage(1, usdWithFreightNote));
+
+        RuleBasedQuoteExtractor extractor = new RuleBasedQuoteExtractor();
+        QuoteCandidate extracted = extractor.extract("doc_usd", "SUP-USD", usdPages);
+        assertThat(extracted.header().defaultCurrency()).isEqualTo("USD");
+        assertThat(extracted.items()).hasSize(1);
+        assertThat(extracted.items().getFirst().currency()).isEqualTo("USD");
+        assertThat(validator.validate(extracted, usdPages)).isEmpty();
+
+        // If a candidate wrongly uses CNY against a USD header, QuoteValidator intercepts via V007
+        QuoteLineItem wrongCny = new QuoteLineItem(
+                1, "PN-101", "Control Valve",
+                new BigDecimal("10"), "PCS", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(extracted.header(), List.of(wrongCny)), usdPages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V007_EVIDENCE_CURRENCY_MISMATCH);
+
+        // If currency cannot be determined anywhere (no header currency, no cell currency), route to NEEDS_REVIEW
+        String noCurrencyPage = """
+                Quotation Q-NOCURR-01
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                PN-101 | Control Valve | 10 | PCS | 80.00 | 800.00
+                """;
+        List<ParsedPage> noCurrPages = List.of(new ParsedPage(1, noCurrencyPage));
+        QuoteCandidate noCurrExtracted = extractor.extract("doc_nocurr", "SUP-NC", noCurrPages);
+        assertThat(noCurrExtracted.items().getFirst().currency()).isNull();
+        assertThat(validator.validate(noCurrExtracted, noCurrPages))
+                .extracting(ValidationIssue::ruleId)
+                .contains(QuoteValidator.RULE_V002_REQUIRED_FIELD_OR_TYPE);
+    }
+
+    @Test
+    void issue06_packagingSpecInProductNameDoesNotSatisfyV006BillingUnit() {
+        String packSpecPage = """
+                供应商报价单 Q-PACK-01 币种：CNY
+                物料编码 | 品名 | 数量 | 单位 | 单价 | 小计
+                SKU-1001 | 一次性手套 12 件装 | 10 | 箱 | 80.00元/箱 | 800.00
+                """;
+        QuoteLineItem wrongPieceUnit = new QuoteLineItem(
+                1, "SKU-1001", "一次性手套 12 件装",
+                new BigDecimal("10"), "件", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1001 | 一次性手套 12 件装 | 10 | 箱 | 80.00元/箱 | 800.00"),
+                false, null);
+
+        List<ValidationIssue> issues = validator.validate(
+                new QuoteCandidate(SAMPLE_HEADER, List.of(wrongPieceUnit)),
+                List.of(new ParsedPage(1, packSpecPage)));
+        assertThat(issues).extracting(ValidationIssue::ruleId)
+                .containsExactly(QuoteValidator.RULE_V006_EVIDENCE_UNIT_MISMATCH);
+    }
+
+    @Test
+    void issue07_omittingOrRecalculatingSubtotalCannotBypassSupplierArithmeticError() {
+        // Original printed subtotal is 850.00 while 10 * 80.00 = 800.00
+        QuoteLineItem omittedSubtotal = new QuoteLineItem(
+                1, "SKU-1004", "高压法兰",
+                new BigDecimal("10"), "箱", new BigDecimal("80.00"), "CNY", null,
+                new EvidenceSpan(1, "SKU-1004 | 高压法兰 | 10 | 箱 | 80.00元/箱 | 850.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(SAMPLE_HEADER, List.of(omittedSubtotal)), SAMPLE_PAGES))
+                .extracting(ValidationIssue::ruleId)
+                .containsExactly(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
+
+        // Candidate silently recalculating subtotal to 800.00 (not matching printed 850.00) MUST be blocked
+        QuoteLineItem recalculatedSubtotal = new QuoteLineItem(
+                1, "SKU-1004", "高压法兰",
+                new BigDecimal("10"), "箱", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1004 | 高压法兰 | 10 | 箱 | 80.00元/箱 | 850.00"),
+                false, null);
+        assertThat(validator.validate(new QuoteCandidate(SAMPLE_HEADER, List.of(recalculatedSubtotal)), SAMPLE_PAGES))
+                .extracting(ValidationIssue::ruleId)
+                .containsExactly(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
+
+        // Even with overrideSubtotalMismatch=true, recalculated 800.00 (mismatching printed 850.00) must NOT pass
+        QuoteLineItem recalculatedWithOverride = new QuoteLineItem(
+                1, "SKU-1004", "高压法兰",
+                new BigDecimal("10"), "箱", new BigDecimal("80.00"), "CNY", new BigDecimal("800.00"),
+                new EvidenceSpan(1, "SKU-1004 | 高压法兰 | 10 | 箱 | 80.00元/箱 | 850.00"),
+                true, "尝试用重算值覆盖");
+        assertThat(validator.validate(new QuoteCandidate(SAMPLE_HEADER, List.of(recalculatedWithOverride)), SAMPLE_PAGES))
+                .extracting(ValidationIssue::ruleId)
+                .containsExactly(QuoteValidator.RULE_V008_SUBTOTAL_MISMATCH);
     }
 
     private static QuoteLineItem validLine1(int lineNo) {

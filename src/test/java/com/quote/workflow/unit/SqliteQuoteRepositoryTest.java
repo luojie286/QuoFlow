@@ -215,6 +215,47 @@ class SqliteQuoteRepositoryTest {
     }
 
     @Test
+    void issue08_replayingStaleReviewDoesNotOverwriteLatestIngestedJobSnapshot() {
+        QuoteRepository.RegisterDocumentResult reg = repository.registerDocumentAndJob(
+                "SUP-001", "quote_replay.pdf", "replay_sha_001", 512, "uploads/replay_sha_001.pdf");
+        QuoteCandidate initialWrong = candidateWithUnit("件");
+        QuoteCandidate v1StillWrong = candidateWithUnit("包");
+        QuoteCandidate v2Fixed = candidateWithUnit("箱");
+        ValidationIssue unitIssue = ValidationIssue.error(
+                "V006_EVIDENCE_UNIT_MISMATCH", 1, "unit", "单位冲突", "BOX", "PACK");
+
+        // v0 -> v1 (still invalid)
+        int v1 = repository.recordReview(
+                reg.job().id(), 0, "req_v0", ReviewAction.SUBMIT_CORRECTIONS,
+                "buyer_a", "第一次修正", initialWrong, v1StillWrong, false, List.of(unitIssue));
+        assertThat(v1).isEqualTo(1);
+
+        // v1 -> v2 (valid) + ingest
+        int v2 = repository.recordReview(
+                reg.job().id(), 1, "req_v1", ReviewAction.SUBMIT_CORRECTIONS,
+                "buyer_a", "第二次修正为箱", v1StillWrong, v2Fixed, true, List.of());
+        assertThat(v2).isEqualTo(2);
+
+        QuoteRepository.IngestResult ingest = repository.ingestQuote(
+                reg.job().id(), reg.document().id(), "SUP-001", v2Fixed);
+
+        // Replay old v0 review write after job reached v2 INGESTED
+        int replayedV0 = repository.recordReview(
+                reg.job().id(), 0, "req_v0", ReviewAction.SUBMIT_CORRECTIONS,
+                "buyer_a", "第一次修正", initialWrong, v1StillWrong, false, List.of(unitIssue));
+
+        assertThat(replayedV0).isEqualTo(1);
+        assertThat(repository.findReviewsByJobId(reg.job().id())).hasSize(2);
+
+        QuoteRepository.JobRecord job = repository.findJobById(reg.job().id()).orElseThrow();
+        assertThat(job.status()).isEqualTo(JobStatus.INGESTED);
+        assertThat(job.reviewVersion()).isEqualTo(2);
+        assertThat(job.batchId()).isEqualTo(ingest.batchId());
+        assertThat(job.issues()).isEmpty();
+        assertThat(job.candidate().items().getFirst().unit()).isEqualTo("箱");
+    }
+
+    @Test
     void localBlobStoreRoundTripsPdfAndArtifacts() {
         byte[] pdf = "%PDF-1.4\nhello".getBytes(StandardCharsets.UTF_8);
         BlobStore.StoredPdf stored = blobStore.storePdf(pdf);
@@ -228,13 +269,17 @@ class SqliteQuoteRepositoryTest {
     }
 
     private static QuoteCandidate sampleCandidate() {
+        return candidateWithUnit("箱");
+    }
+
+    private static QuoteCandidate candidateWithUnit(String unit) {
         QuoteHeader header = new QuoteHeader("Q-2026-088", "2026-12-01", "CNY");
         QuoteLineItem item = new QuoteLineItem(
                 1,
                 "SKU-1001",
                 "不锈钢阀门 DN50",
                 new BigDecimal("10"),
-                "箱",
+                unit,
                 new BigDecimal("80.00"),
                 "CNY",
                 new BigDecimal("800.00"),

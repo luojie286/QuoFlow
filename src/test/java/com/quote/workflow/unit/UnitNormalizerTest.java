@@ -71,6 +71,17 @@ class UnitNormalizerTest {
 
         assertThat(UnitNormalizer.extractUnitsFromEvidence("不锈钢紧固件 单位：打 12.00"))
                 .containsExactly(CanonicalUnit.DOZEN);
+
+        // Issue 6: Packaging spec inside product name ("12 件装" / "12件装") must NOT be treated as billing unit
+        assertThat(UnitNormalizer.extractUnitsFromEvidence(
+                "SKU-1001 | 一次性手套 12 件装 | 10 | 箱 | 80.00元/箱 | 800.00"))
+                .containsExactly(CanonicalUnit.BOX);
+        assertThat(UnitNormalizer.extractUnitsFromEvidence(
+                "SKU-1001 | 一次性手套 12件装 | 10 | 80.00元/箱 | 800.00"))
+                .containsExactly(CanonicalUnit.BOX);
+        assertThat(UnitNormalizer.extractUnitsFromEvidence(
+                "SKU-1001 | 12件装工业胶带 | 10箱 | 80.00 | 800.00"))
+                .containsExactly(CanonicalUnit.BOX);
     }
 
     @Test
@@ -94,6 +105,28 @@ class UnitNormalizerTest {
                         new BigDecimal("5"),
                         new BigDecimal("80.00"),
                         new BigDecimal("400.00"));
+
+        // Issue 2: Negative amounts must preserve their minus sign without corrupting dates or SKU codes
+        List<BigDecimal> negativeAmounts = UnitNormalizer.extractNumbersFromEvidence(
+                "SKU-1001 | 阀门 | 10 | 箱 | -80.00 | -800.00");
+        assertThat(negativeAmounts)
+                .usingComparatorForType(BigDecimal::compareTo, BigDecimal.class)
+                .containsExactly(
+                        new BigDecimal("10"),
+                        new BigDecimal("-80.00"),
+                        new BigDecimal("-800.00"));
+
+        List<BigDecimal> negativeCurrencyAmounts = UnitNormalizer.extractNumbersFromEvidence(
+                "PN-101 | Valve 2026-12-01 | 5 | PCS | -$1,250.50 | ¥-6,252.50");
+        assertThat(negativeCurrencyAmounts)
+                .usingComparatorForType(BigDecimal::compareTo, BigDecimal.class)
+                .containsExactly(
+                        new BigDecimal("2026"),
+                        new BigDecimal("12"),
+                        new BigDecimal("1"),
+                        new BigDecimal("5"),
+                        new BigDecimal("-1250.50"),
+                        new BigDecimal("-6252.50"));
     }
 
     @Test

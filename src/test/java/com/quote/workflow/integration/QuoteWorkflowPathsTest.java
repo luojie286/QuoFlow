@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.quote.workflow.api.ApiDtos;
+import com.quote.workflow.api.QuoteService;
+import com.quote.workflow.config.AppProperties;
 import com.quote.workflow.config.JacksonConfig;
 import com.quote.workflow.config.SqliteConfig;
 import com.quote.workflow.config.TemporalConfig;
@@ -25,11 +28,23 @@ import com.quote.workflow.storage.SqliteQuoteRepository;
 import com.quote.workflow.storage.SqliteTransactionRunner;
 import com.quote.workflow.support.TestPdfFactory;
 import com.quote.workflow.temporal.FaultInjector;
+import com.quote.workflow.temporal.QuoteActivities;
 import com.quote.workflow.temporal.QuoteActivitiesImpl;
 import com.quote.workflow.temporal.QuoteIngestionWorkflow;
 import com.quote.workflow.temporal.QuoteIngestionWorkflowImpl;
+import com.quote.workflow.temporal.WorkflowDtos.ExtractQuoteInput;
+import com.quote.workflow.temporal.WorkflowDtos.ExtractQuoteResult;
+import com.quote.workflow.temporal.WorkflowDtos.IngestQuoteInput;
+import com.quote.workflow.temporal.WorkflowDtos.IngestQuoteResult;
+import com.quote.workflow.temporal.WorkflowDtos.MarkTerminalStatusInput;
+import com.quote.workflow.temporal.WorkflowDtos.ParsePdfInput;
+import com.quote.workflow.temporal.WorkflowDtos.ParsePdfResult;
+import com.quote.workflow.temporal.WorkflowDtos.RecordReviewInput;
+import com.quote.workflow.temporal.WorkflowDtos.RecordReviewResult;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewCommand;
 import com.quote.workflow.temporal.WorkflowDtos.ReviewUpdateResult;
+import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteInput;
+import com.quote.workflow.temporal.WorkflowDtos.ValidateQuoteResult;
 import com.quote.workflow.temporal.WorkflowDtos.WorkflowInput;
 import com.quote.workflow.temporal.WorkflowDtos.WorkflowResult;
 import com.quote.workflow.temporal.WorkflowDtos.WorkflowStateSnapshot;
@@ -46,12 +61,20 @@ import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.http.HttpStatus;
 
 /**
  * Integration tests covering all 10 core workflow paths (FUNC-01 ~ FUNC-10)
@@ -69,10 +92,12 @@ class QuoteWorkflowPathsTest {
     private SqliteQuoteRepository repository;
     private LocalBlobStore blobStore;
     private FakeQuoteExtractor fakeExtractor;
+    private volatile Function<ValidateQuoteInput, ValidateQuoteResult> validateInterceptor;
 
     @BeforeEach
     void setUp() {
         FaultInjector.reset();
+        validateInterceptor = null;
         ObjectMapper objectMapper = JacksonConfig.createObjectMapper();
         DataSource dataSource = SqliteConfig.createSqliteDataSource(tempDir.resolve("workflow.db"));
         SqliteTransactionRunner txRunner = new SqliteTransactionRunner(dataSource);
@@ -81,8 +106,9 @@ class QuoteWorkflowPathsTest {
         blobStore = new LocalBlobStore(tempDir.resolve("blobs"), objectMapper);
         fakeExtractor = new FakeQuoteExtractor();
 
-        QuoteActivitiesImpl activities = new QuoteActivitiesImpl(
+        QuoteActivitiesImpl baseActivities = new QuoteActivitiesImpl(
                 blobStore, new PdfQuoteParser(), fakeExtractor, new QuoteValidator(), repository);
+        QuoteActivities activities = new InterceptableQuoteActivities(baseActivities);
 
         TestEnvironmentOptions envOptions = TestEnvironmentOptions.newBuilder()
                 .setWorkflowClientOptions(WorkflowClientOptions.newBuilder()
@@ -402,6 +428,192 @@ class QuoteWorkflowPathsTest {
 
         QuoteRepository.JobRecord job = repository.findJobById(reg.job().id()).orElseThrow();
         assertThat(job.status()).isEqualTo(JobStatus.EXPIRED);
+    }
+
+    @Test
+    void issue09_revalidationRetryExhaustionRestoresNeedsReviewAndAllowsSubsequentReview() throws Exception {
+        byte[] pdf = TestPdfFactory.createStandardChineseQuotePdf("Q-ISSUE-09");
+        fakeExtractor.onSupplierReturn("SUP-ISS09", unitConflictCandidate("Q-ISSUE-09"));
+
+        QuoteRepository.RegisterDocumentResult reg = registerPdf("SUP-ISS09", "issue09.pdf", pdf);
+        QuoteIngestionWorkflow workflow = startAsync(reg, 604800);
+        awaitStatus(workflow, JobStatus.NEEDS_REVIEW);
+
+        // Simulate 3 consecutive storage read failures during re-validation (exhausting maxAttempts=3)
+        AtomicInteger failedAttempts = new AtomicInteger(0);
+        validateInterceptor = input -> {
+            if (!input.persistStatus()) {
+                failedAttempts.incrementAndGet();
+                throw new RuntimeException("Simulated transient blob store read failure");
+            }
+            return null;
+        };
+
+        assertThatThrownBy(() -> workflow.submitReview(new ReviewCommand(
+                ReviewAction.SUBMIT_CORRECTIONS,
+                "buyer_recovery",
+                0,
+                "req_issue09_fail",
+                "初次修正遭遇临时存储故障",
+                validCandidate("Q-ISSUE-09"))))
+                .isInstanceOf(WorkflowUpdateException.class);
+
+        assertThat(failedAttempts.get()).isEqualTo(3);
+
+        // Workflow MUST have rolled back to NEEDS_REVIEW with reviewVersion still 0 and 0 audit records
+        WorkflowStateSnapshot recoveredState = workflow.getState();
+        assertThat(recoveredState.status()).isEqualTo(JobStatus.NEEDS_REVIEW);
+        assertThat(recoveredState.reviewVersion()).isEqualTo(0);
+        assertThat(repository.findReviewsByJobId(reg.job().id())).isEmpty();
+
+        // Storage recovers: clear interceptor and submit review again at version 0 -> succeeds and ingests!
+        validateInterceptor = null;
+        ReviewUpdateResult retryOk = workflow.submitReview(new ReviewCommand(
+                ReviewAction.SUBMIT_CORRECTIONS,
+                "buyer_recovery",
+                0,
+                "req_issue09_ok",
+                "存储恢复后重新提交合法修正",
+                validCandidate("Q-ISSUE-09")));
+
+        assertThat(retryOk.status()).isEqualTo(JobStatus.INGESTED);
+        assertThat(retryOk.validationPassed()).isTrue();
+        assertThat(retryOk.reviewVersion()).isEqualTo(1);
+        assertThat(retryOk.batchId()).startsWith("batch_");
+        assertThat(repository.findReviewsByJobId(reg.job().id())).hasSize(1);
+        assertThat(repository.findJobById(reg.job().id()).orElseThrow().status()).isEqualTo(JobStatus.INGESTED);
+    }
+
+    @Test
+    void issue10_concurrentSameVersionReviewDuringRevalidationReturnsVersionConflict() throws Exception {
+        byte[] pdf = TestPdfFactory.createStandardChineseQuotePdf("Q-ISSUE-10");
+        fakeExtractor.onSupplierReturn("SUP-ISS10", unitConflictCandidate("Q-ISSUE-10"));
+
+        QuoteRepository.RegisterDocumentResult reg = registerPdf("SUP-ISS10", "issue10.pdf", pdf);
+        QuoteIngestionWorkflow workflow = startAsync(reg, 604800);
+        awaitStatus(workflow, JobStatus.NEEDS_REVIEW);
+
+        CountDownLatch enteredRevalidation = new CountDownLatch(1);
+        CountDownLatch releaseRevalidation = new CountDownLatch(1);
+        validateInterceptor = input -> {
+            if (!input.persistStatus()) {
+                enteredRevalidation.countDown();
+                try {
+                    releaseRevalidation.await(10, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return null;
+        };
+
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<ReviewUpdateResult> firstCall = pool.submit(() -> workflow.submitReview(new ReviewCommand(
+                    ReviewAction.SUBMIT_CORRECTIONS,
+                    "buyer_first",
+                    0,
+                    "req_issue10_first",
+                    "第一笔修正正在二次校验",
+                    validCandidate("Q-ISSUE-10"))));
+
+            assertThat(enteredRevalidation.await(5, TimeUnit.SECONDS)).isTrue();
+            // Confirm workflow status is VALIDATING while first submission is in flight
+            assertThat(workflow.getState().status()).isEqualTo(JobStatus.VALIDATING);
+
+            // Second concurrent submission at same version=0 via QuoteService MUST return 409 VERSION_CONFLICT
+            ObjectProvider<WorkflowClient> provider = new ObjectProvider<>() {
+                @Override
+                public WorkflowClient getObject(Object... args) {
+                    return workflowClient;
+                }
+
+                @Override
+                public WorkflowClient getIfAvailable() {
+                    return workflowClient;
+                }
+
+                @Override
+                public WorkflowClient getIfUnique() {
+                    return workflowClient;
+                }
+
+                @Override
+                public WorkflowClient getObject() {
+                    return workflowClient;
+                }
+            };
+            QuoteService quoteService = new QuoteService(new AppProperties(), blobStore, repository, provider);
+
+            assertThatThrownBy(() -> quoteService.submitReview(
+                    reg.job().id(),
+                    new ApiDtos.ReviewRequest(
+                            ReviewAction.SUBMIT_CORRECTIONS,
+                            "buyer_second",
+                            0,
+                            "req_issue10_second",
+                            "并发同版本提交",
+                            validCandidate("Q-ISSUE-10"))))
+                    .isInstanceOf(ApiDtos.ApiException.class)
+                    .satisfies(ex -> {
+                        ApiDtos.ApiException apiEx = (ApiDtos.ApiException) ex;
+                        assertThat(apiEx.getHttpStatus()).isEqualTo(HttpStatus.CONFLICT);
+                        assertThat(apiEx.getErrorCode()).isEqualTo("VERSION_CONFLICT");
+                    });
+
+            releaseRevalidation.countDown();
+            ReviewUpdateResult firstResult = firstCall.get(10, TimeUnit.SECONDS);
+            assertThat(firstResult.status()).isEqualTo(JobStatus.INGESTED);
+            assertThat(firstResult.reviewVersion()).isEqualTo(1);
+        } finally {
+            releaseRevalidation.countDown();
+            pool.shutdownNow();
+        }
+    }
+
+    private final class InterceptableQuoteActivities implements QuoteActivities {
+        private final QuoteActivities delegate;
+
+        private InterceptableQuoteActivities(QuoteActivities delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public ParsePdfResult parsePdf(ParsePdfInput input) {
+            return delegate.parsePdf(input);
+        }
+
+        @Override
+        public ExtractQuoteResult extractQuote(ExtractQuoteInput input) {
+            return delegate.extractQuote(input);
+        }
+
+        @Override
+        public ValidateQuoteResult validateQuote(ValidateQuoteInput input) {
+            Function<ValidateQuoteInput, ValidateQuoteResult> interceptor = validateInterceptor;
+            if (interceptor != null) {
+                ValidateQuoteResult override = interceptor.apply(input);
+                if (override != null) {
+                    return override;
+                }
+            }
+            return delegate.validateQuote(input);
+        }
+
+        @Override
+        public RecordReviewResult recordReview(RecordReviewInput input) {
+            return delegate.recordReview(input);
+        }
+
+        @Override
+        public IngestQuoteResult ingestQuote(IngestQuoteInput input) {
+            return delegate.ingestQuote(input);
+        }
+
+        @Override
+        public void markTerminalStatus(MarkTerminalStatusInput input) {
+            delegate.markTerminalStatus(input);
+        }
     }
 
     private QuoteRepository.RegisterDocumentResult registerPdf(String supplierId, String filename, byte[] pdf) {
