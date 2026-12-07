@@ -165,7 +165,7 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
             }
             if (priceIdx < 0 && matchesAny(cell, "单价", "unit price", "price")) {
                 priceIdx = i;
-            } else if (currencyIdx < 0 && matchesAny(cell, "币种", "货币", "currency", "curr")) {
+            } else if (currencyIdx < 0 && matchesAny(cell, "币种", "币别", "货币", "currency", "curr")) {
                 currencyIdx = i;
             } else if (subtotalIdx < 0 && matchesAny(cell, "小计", "金额", "amount", "subtotal", "line total", "total")) {
                 subtotalIdx = i;
@@ -209,7 +209,7 @@ public class RuleBasedQuoteExtractor implements QuoteExtractor {
 
         BigDecimal quantity = extractFirstNumber(qtyCell);
         BigDecimal unitPrice = extractFirstNumber(priceCell);
-        if (quantity == null || unitPrice == null) {
+        if (quantity == null && unitPrice == null) {
             return Optional.empty();
         }
 
